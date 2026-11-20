@@ -96,7 +96,7 @@ struct Project {
 pub fn run(specs: Vec<AppSpec>) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Spumcake Studio")
+            .with_title("Spumcake for Desktop")
             // The desktop matches the window to its launcher entry and icon by
             // this id, which is the desktop file's name.
             .with_app_id(APP_ID)
@@ -315,7 +315,7 @@ impl HostWindow {
             renders: HashMap::new(),
             next_render: 0,
             keys: crate::keys::Keys::default(),
-            runner: crate::runner::Runner::default(),
+            runner: crate::runner::Runner::with_stand_in(std::env::var_os(crate::runner::STAND_IN_VARIABLE).is_some_and(|value| value == "1")),
             prompt_page: crate::prompt_page::PromptPage::default(),
             publishing: publishing::Publishing::default(),
             previews: previews::Previews::default(),
@@ -1667,26 +1667,12 @@ impl HostWindow {
         self.show_report(request);
     }
 
-    /// A request's report page, `requests/<request>.html` in the project.
-    fn report_page(&self, request: &str) -> Result<PathBuf, String> {
-        let plain = !request.is_empty() && request != "." && request != ".." && !request.contains(['/', '\\']);
-        if !plain {
-            return Err(format!("“{request}” names no request, so there is no report to show."));
-        }
-        let Some(project) = &self.project else {
-            return Err(String::from("No project is open, so there is no report to show."));
-        };
-        let page = project.folder.join("requests").join(format!("{request}.html"));
-        if !page.is_file() {
-            return Err(format!("Request {request} has no report yet."));
-        }
-        Ok(page)
-    }
-
     fn take_cell_requests(&mut self) {
         let mut runs = Vec::new();
         let mut stops = Vec::new();
+        let mut declared = Vec::new();
         for (app, started) in self.apps.iter_mut().enumerate() {
+            declared.extend(started.running.declared.cells_declared.drain(..).map(|tab| (app, tab)));
             runs.extend(
                 started
                     .running
@@ -1703,6 +1689,15 @@ impl HostWindow {
                     .drain(..)
                     .map(|(tab, cell)| (app, tab, cell)),
             );
+        }
+        declared.dedup();
+        for (app, tab) in declared {
+            if !self.send_draft_rounds(app, &tab)
+                && let Some(started) = self.apps.get_mut(app)
+                && !started.running.declared.cells_declared.contains(&tab)
+            {
+                started.running.declared.cells_declared.push_back(tab);
+            }
         }
         for (app, tab, cell) in runs {
             self.start_recipe_run(app, &tab, &cell);
@@ -2664,6 +2659,9 @@ impl HostWindow {
                         cost: view.cost.as_deref(),
                         root: root.as_deref(),
                         previews: Some(&self.previews.shown),
+                        cues: &view.cues,
+                        cue_note: view.cue_note,
+                        sound_cues: Some(&view.sound_cues),
                         ..Default::default()
                     };
                     panel::show_with(&mut column, properties.as_ref(), &card, panel_rect)
