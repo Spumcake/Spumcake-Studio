@@ -320,6 +320,7 @@ mod tests {
             in_use,
             outlined,
             unverified: false,
+            finishing: Vec::new(),
         };
         read.assets = vec![
             asset("library/2026-11-10_12-01-expressions-2.png", false, false, 2),

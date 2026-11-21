@@ -174,7 +174,7 @@ pub(crate) fn tools() -> Vec<Tool> {
 
 /// Whether `name` is one of the runner's tools.
 pub(crate) fn is_runner_tool(name: &str) -> bool {
-    matches!(name, RUN_COMMAND | SEND_REQUEST | RERUN_STEP | WEB_SEARCH | FETCH_PAGE | DOWNLOAD_FILE)
+    matches!(name, RUN_COMMAND | SEND_REQUEST | RERUN_STEP | FIX_CHAIN | WEB_SEARCH | FETCH_PAGE | DOWNLOAD_FILE)
 }
 
 /// What a script is run with: its folder, and its environment.
@@ -493,10 +493,44 @@ fn skills_argv(scripts: &Path, script: &str, args: &[&str]) -> Vec<String> {
 fn skills_run(argv: &[String], cwd: &Path, vars: &[(String, String)]) -> Result<String, String> {
     let out = Command::new(&argv[0]).args(&argv[1..]).current_dir(cwd).envs(vars.iter().map(|(name, value)| (name.as_str(), value.as_str()))).output().map_err(|error| format!("Could not run {}: {error}", argv[1]))?;
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        // A script that failed saying nothing on its error output is said
+        // by its last line of output, or else plainly.
+        let said = [&out.stderr, &out.stdout].into_iter().map(|text| String::from_utf8_lossy(text).trim().to_string()).find(|text| !text.is_empty());
+        return Err(said.map(|text| text.lines().last().unwrap_or("").to_string()).unwrap_or_else(|| String::from(STOPPED_WITHOUT_WORDS)));
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
+
+/// What a failure that gave no reason says, so none reaches the user with
+/// no words.
+pub(crate) const STOPPED_WITHOUT_WORDS: &str = "It stopped without saying why.";
+
+/// The approved take refusal for anything else, as Use this take says it.
+const TAKE_NOT_PUBLISHED: &str = "The take could not be put in use.";
+
+/// The step a `pipeline.py rerun <n> --step <chain> <step>` rebuilds.
+fn rebuilt_step(argv: &[String]) -> Option<(String, String, String)> {
+    let at = argv.iter().position(|word| word == "rerun")?;
+    if !argv.get(at - 1)?.ends_with("pipeline.py") {
+        return None;
+    }
+    let pipeline = argv.get(at + 1)?.clone();
+    let step = argv.iter().position(|word| word == "--step")?;
+    Some((pipeline, argv.get(step + 1)?.clone(), argv.get(step + 2)?.clone()))
+}
+
+// The fix of the dependency chain's refusals, in plain words in place of
+// Skills' own, as the take answers' are.
+const FIX_NO_PIPELINE: &str = "This project has no pipeline <pipeline>.";
+const FIX_UNREAD: &str = "What is out of date could not be read, so nothing was planned.";
+const FIX_NOTHING: &str = "Nothing is out of date, so there is nothing to fix.";
+const FIX_NOT_PLANNED: &str = "<artifact> could not be planned, so nothing was asked.";
+const FIX_STOPPED_BY_USER: &str = "You stopped the fix before <artifact>.";
+const FIX_NOT_COLLECTED: &str = "<artifact>'s request is still at its endpoint and could not be collected yet, so the fix stopped there. A later fix collects it.";
+const FIX_PLAN_CHANGED: &str = "<artifact>'s plan changed by more than the fixes before it, so the fix stopped there.";
+const FIX_NOT_MADE: &str = "<artifact> could not be made again, so the fix stopped there.";
+const FIX_NO_FILE: &str = "<artifact> was made again but gave no file, so the fix stopped there.";
+const FIX_NOT_PUBLISHED: &str = "<artifact>'s new take could not be put in use as its fix, so the fix stopped there.";
 
 /// The steps to fix: each step whose artifact Skills finds out of date and
 /// was not ignored, as `touches --json` lists them, in the order of what
@@ -504,10 +538,13 @@ fn skills_run(argv: &[String], cwd: &Path, vars: &[(String, String)]) -> Result<
 /// chain order where that leaves a choice; and what is out of date but made
 /// by no step.
 fn steps_to_fix(scripts: &Path, cwd: &Path, vars: &[(String, String)], pipeline: &str) -> Result<(Vec<(String, String, String, Vec<String>)>, Vec<String>, Vec<String>), String> {
-    let touches: Value = serde_json::from_str(&skills_run(&skills_argv(scripts, "pipeline.py", &["touches", pipeline, "--json"]), cwd, vars)?).map_err(|error| format!("What is out of date could not be read: {error}"))?;
+    // Skills' own words never reach the user: a pipeline the project does
+    // not have, or anything else that keeps what is out of date unread.
+    let unread = |said: String| if said.starts_with("no pipeline") { FIX_NO_PIPELINE.replace("<pipeline>", pipeline) } else { String::from(FIX_UNREAD) };
+    let touches: Value = serde_json::from_str(&skills_run(&skills_argv(scripts, "pipeline.py", &["touches", pipeline, "--json"]), cwd, vars).map_err(unread)?).map_err(|_| String::from(FIX_UNREAD))?;
     let stale: Vec<&str> = touches.get("out_of_date").and_then(Value::as_array).into_iter().flatten().filter_map(|entry| entry.get("artifact").and_then(Value::as_str)).collect();
     let query = "SELECT json_array(c.ord, s.ord, s.chain, s.name, s.artifact, s.refs) FROM step s JOIN chain c ON c.name = s.chain WHERE s.artifact IS NOT NULL AND s.artifact != ''";
-    let mut steps: Vec<FixOrder> = skills_run(&skills_argv(scripts, "pipeline.py", &["sql", pipeline, query, "--read-only"]), cwd, vars)?
+    let mut steps: Vec<FixOrder> = skills_run(&skills_argv(scripts, "pipeline.py", &["sql", pipeline, query, "--read-only"]), cwd, vars).map_err(unread)?
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter_map(|row| {
@@ -657,9 +694,19 @@ fn collect_take(scripts: &Path, cwd: &Path, vars: &[(String, String)], id: &str)
 /// A fix's take published at once as its artifact's next version, with
 /// `--fixes` and what its step refers to.
 fn publish_fix(scripts: &Path, cwd: &Path, vars: &[(String, String)], pipeline: &str, step: &FixStep, take: &str, request: Option<&str>) -> Result<(), String> {
+    publish_take(scripts, cwd, vars, pipeline, step, take, request, true)
+}
+
+/// A take of a step published as its artifact's next version, with
+/// `--fixes` when it was made again because it was out of date, from the
+/// artifacts its step refers to.
+fn publish_take(scripts: &Path, cwd: &Path, vars: &[(String, String)], pipeline: &str, step: &FixStep, take: &str, request: Option<&str>, fixes: bool) -> Result<(), String> {
     let query = format!("SELECT refs FROM step WHERE chain='{}' AND name='{}'", step.chain.replace('\'', "''"), step.step.replace('\'', "''"));
     let refs: Vec<Value> = skills_run(&skills_argv(scripts, "pipeline.py", &["sql", pipeline, &query, "--read-only"]), cwd, vars).ok().and_then(|printed| serde_json::from_str(printed.trim()).ok()).unwrap_or_default();
-    let mut args: Vec<String> = ["publish", pipeline, &step.artifact, "--file", take, "--chain", &step.chain, "--fixes"].iter().map(|arg| arg.to_string()).collect();
+    let mut args: Vec<String> = ["publish", pipeline, &step.artifact, "--file", take, "--chain", &step.chain].iter().map(|arg| arg.to_string()).collect();
+    if fixes {
+        args.push(String::from("--fixes"));
+    }
     if let Some(request) = request {
         args.extend([String::from("--request"), request.to_string()]);
     }
@@ -871,6 +918,10 @@ struct Job {
     /// It was approved to spend: Stop never kills it, since what it sent
     /// may already be paid for.
     spends: bool,
+    /// A script step rebuilt by hand, by its pipeline, chain, and name: its
+    /// take is published as the step's artifact's next version when it
+    /// ends, on the same yes.
+    publish: Option<(String, String, String)>,
 }
 
 /// Research running on a thread of its own: a page read, the approved
@@ -926,7 +977,9 @@ pub(crate) enum Begun {
 }
 
 fn failed(call: &str, reason: impl Into<String>) -> ToolResult {
-    ToolResult { call: call.to_string(), ok: false, output: json!({ "error": reason.into() }), images: Vec::new() }
+    let reason = reason.into();
+    let reason = if reason.trim().is_empty() { String::from(STOPPED_WITHOUT_WORDS) } else { reason };
+    ToolResult { call: call.to_string(), ok: false, output: json!({ "error": reason }), images: Vec::new() }
 }
 
 impl Runner {
@@ -1092,7 +1145,7 @@ impl Runner {
                 return self.plan_later(call, move || {
                     let (found, not_fixed, waiting) = steps_to_fix(&scripts, &cwd, &vars, &pipeline)?;
                     if found.is_empty() && not_fixed.is_empty() {
-                        return Err(String::from("Nothing is out of date, so there is nothing to fix."));
+                        return Err(String::from(FIX_NOTHING));
                     }
                     if found.is_empty() {
                         let mut said = not_fixed_line(&not_fixed);
@@ -1109,7 +1162,7 @@ impl Runner {
                         if plan_stand_in {
                             argv.push(String::from("--stand-in"));
                         }
-                        let (mut plan, hash) = planned(&argv, &cwd, &vars, plan_stand_in)?;
+                        let (mut plan, hash) = planned(&argv, &cwd, &vars, plan_stand_in).map_err(|_| FIX_NOT_PLANNED.replace("<artifact>", &artifact))?;
                         // A request still at its endpoint is collected, never
                         // made again, when it was sent as the step is now and
                         // from nothing this fix replaces; else it would bring
@@ -1230,6 +1283,47 @@ impl Runner {
         self.tasks.push(Task { call: call.to_string(), done, stop });
     }
 
+    /// A script step's take, rebuilt by hand, published as its artifact's
+    /// next version: with `--fixes` when Skills had it out of date, as a fix
+    /// is, else as a plain new version.
+    fn publish_rebuild(&mut self, call: &str, pipeline: String, chain: String, step: String, mut output: Value, all: String) {
+        let (answered, cwd, vars) = (call.to_string(), self.cwd.clone(), self.env.clone());
+        let Some(scripts) = self.scripts.clone() else {
+            let missing = failed(call, crate::skills_checkout::MISSING);
+            return self.spawn(call, move |_| missing);
+        };
+        self.spawn(call, move |_| {
+            let made = all.lines().rev().find_map(|line| serde_json::from_str::<Value>(line.trim()).ok().filter(|made| made.get("files").is_some())).unwrap_or(Value::Null);
+            let Some(take) = made.get("files").and_then(Value::as_array).and_then(|files| files.first()).and_then(Value::as_str).map(String::from) else {
+                output["error"] = json!(FIX_NO_FILE.replace("<artifact>", &step));
+                return ToolResult { call: answered, ok: false, output, images: Vec::new() };
+            };
+            let query = format!("SELECT artifact FROM step WHERE chain='{}' AND name='{}'", chain.replace('\'', "''"), step.replace('\'', "''"));
+            let artifact = skills_run(&skills_argv(&scripts, "pipeline.py", &["sql", &pipeline, &query, "--read-only"]), &cwd, &vars).ok().map(|printed| printed.trim().to_string()).filter(|artifact| !artifact.is_empty());
+            let Some(artifact) = artifact else {
+                // A step that makes no artifact has nothing to publish.
+                output["take"] = json!(take);
+                return ToolResult { call: answered, ok: true, output, images: Vec::new() };
+            };
+            let outlined = skills_run(&skills_argv(&scripts, "pipeline.py", &["touches", &pipeline, "--json"]), &cwd, &vars)
+                .ok()
+                .and_then(|printed| serde_json::from_str::<Value>(&printed).ok())
+                .is_some_and(|touches| touches["out_of_date"].as_array().into_iter().flatten().any(|entry| entry["artifact"] == artifact.as_str()));
+            let rebuilt = FixStep { chain, step, artifact: artifact.clone(), hash: String::new(), collect: None, plan: None };
+            match publish_take(&scripts, &cwd, &vars, &pipeline, &rebuilt, &take, None, outlined) {
+                Ok(()) => {
+                    output["published"] = json!({ "artifact": artifact, "file": take, "fix": outlined });
+                    ToolResult { call: answered, ok: true, output, images: Vec::new() }
+                }
+                Err(reason) => {
+                    output["error"] = json!(TAKE_NOT_PUBLISHED);
+                    output["detail"] = json!(reason);
+                    ToolResult { call: answered, ok: false, output, images: Vec::new() }
+                }
+            }
+        });
+    }
+
     /// The approved fix of the dependency chain, run step by step: each
     /// later step planned again and run only when it is the plan approved
     /// but for the files the fixes before it made; each result published as
@@ -1243,10 +1337,13 @@ impl Runner {
             let Fix { scripts, pipeline, steps, not_fixed, waiting, left_pending, .. } = fix;
             let mut published: HashMap<String, String> = HashMap::new();
             let mut done: Vec<Value> = Vec::new();
-            let mut stopped: Option<String> = None;
+            // Where it stopped: a plain sentence for the user, and what
+            // Skills said, for the assistant.
+            let mut stopped: Option<(String, String)> = None;
             for (index, step) in steps.iter().enumerate() {
+                let at = |sentence: &str, detail: String| Some((sentence.replace("<artifact>", &step.artifact), detail));
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    stopped = Some(String::from("the user stopped the fix"));
+                    stopped = at(FIX_STOPPED_BY_USER, String::new());
                     break;
                 }
                 // A request still at its endpoint: collected, never made again.
@@ -1254,12 +1351,12 @@ impl Runner {
                     let take = match collect_take(&scripts, &cwd, &vars, id) {
                         Ok(take) => take,
                         Err(reason) => {
-                            stopped = Some(format!("{} / {}: {reason}", step.chain, step.step));
+                            stopped = at(FIX_NOT_COLLECTED, reason);
                             break;
                         }
                     };
                     if let Err(reason) = publish_fix(&scripts, &cwd, &vars, &pipeline, step, &take, Some(id)) {
-                        stopped = Some(reason);
+                        stopped = at(FIX_NOT_PUBLISHED, reason);
                         break;
                     }
                     published.insert(step.artifact.clone(), take.clone());
@@ -1278,7 +1375,7 @@ impl Runner {
                     match planned(&argv, &cwd, &vars, plan_stand_in).and_then(|(plan, hash)| same_but_fixed(&approved[plan_index], &plan, &published).map(|()| hash)) {
                         Ok(hash) => hash,
                         Err(reason) => {
-                            stopped = Some(format!("{} / {}: {reason}", step.chain, step.step));
+                            stopped = at(FIX_PLAN_CHANGED, reason);
                             break;
                         }
                     }
@@ -1290,7 +1387,7 @@ impl Runner {
                 let made = match skills_run(&argv, &cwd, &vars) {
                     Ok(printed) => printed.lines().rev().find_map(|line| serde_json::from_str::<Value>(line.trim()).ok()).unwrap_or(Value::Null),
                     Err(reason) => {
-                        stopped = Some(format!("{} / {}: {reason}", step.chain, step.step));
+                        stopped = at(FIX_NOT_MADE, reason);
                         break;
                     }
                 };
@@ -1301,21 +1398,21 @@ impl Runner {
                     Some(id) => match collect_take(&scripts, &cwd, &vars, id) {
                         Ok(take) => take,
                         Err(reason) => {
-                            stopped = Some(format!("{} / {}: {reason}", step.chain, step.step));
+                            stopped = at(FIX_NOT_COLLECTED, reason);
                             break;
                         }
                     },
                     None => match made.get("files").and_then(Value::as_array).and_then(|files| files.first()).and_then(Value::as_str) {
                         Some(take) => take.to_string(),
                         None => {
-                            stopped = Some(format!("{} / {} made no file", step.chain, step.step));
+                            stopped = at(FIX_NO_FILE, String::new());
                             break;
                         }
                     },
                 };
                 let request = pending.or_else(|| made.get("report").and_then(Value::as_str).and_then(|report| Path::new(report).file_stem()).map(|stem| stem.to_string_lossy().to_string()));
                 if let Err(reason) = publish_fix(&scripts, &cwd, &vars, &pipeline, step, &take, request.as_deref()) {
-                    stopped = Some(reason);
+                    stopped = at(FIX_NOT_PUBLISHED, reason);
                     break;
                 }
                 published.insert(step.artifact.clone(), take.clone());
@@ -1331,9 +1428,13 @@ impl Runner {
             if !left_pending.is_empty() {
                 output["made_again_though_still_at_its_endpoint"] = json!(left_pending);
             }
-            if let Some(reason) = &stopped {
+            if let Some((sentence, detail)) = &stopped {
                 let left: Vec<&str> = steps.iter().skip(published.len()).map(|step| step.artifact.as_str()).collect();
-                output["stopped"] = json!(reason);
+                output["error"] = json!(sentence);
+                output["stopped"] = json!(sentence);
+                if !detail.is_empty() {
+                    output["detail"] = json!(detail);
+                }
                 output["not_fixed"] = json!(left);
                 output["next"] = json!("Tell the user where it stopped and why. A new fix_dependency_chain plans the rest on a new card.");
             }
@@ -1421,7 +1522,23 @@ impl Runner {
                 self.fix_chain(&call, fix, plans, stand_in || self.always_stand_in);
                 return None;
             }
-            Asking::Plans { runs, stand_in, plans, .. } => (runs, !stand_in && !self.always_stand_in && plans.iter().any(|plan| plan.get("endpoint").is_some_and(|endpoint| !endpoint.is_null()))),
+            Asking::Plans { runs, stand_in, plans, .. } => {
+                // A script step rebuilt by hand is published when it ends,
+                // as each rebuild is the next iteration of its artifact.
+                let script_only = plans.iter().all(|plan| plan.get("endpoint").is_none_or(Value::is_null));
+                let rebuilt = runs.first().filter(|_| script_only && runs.len() == 1).and_then(|run| rebuilt_step(run));
+                let spending = !stand_in && !self.always_stand_in && plans.iter().any(|plan| plan.get("endpoint").is_some_and(|endpoint| !endpoint.is_null()));
+                let first = runs[0].clone();
+                return match self.start(&call, &tool, first, runs[1..].to_vec(), String::new(), spending) {
+                    Ok(()) => {
+                        if let Some(job) = self.jobs.last_mut() {
+                            job.publish = rebuilt;
+                        }
+                        None
+                    }
+                    Err(reason) => Some(failed(&call, reason)),
+                };
+            }
             Asking::Searches { searches, .. } => {
                 let Some(key) = self.search_key.take() else { return Some(failed(&call, "Brave Search has no key.")) };
                 self.search(&call, searches, key);
@@ -1477,7 +1594,7 @@ impl Runner {
                 }
             }));
         }
-        self.jobs.push(Job { call: call.to_string(), tool: tool.to_string(), argv, child, output, readers, shown: 0, then, before, spends });
+        self.jobs.push(Job { call: call.to_string(), tool: tool.to_string(), argv, child, output, readers, shown: 0, then, before, spends, publish: None });
         Ok(())
     }
 
@@ -1572,6 +1689,7 @@ impl Runner {
         let mut live = Vec::new();
         let mut next = Vec::new();
         let mut kept = Vec::new();
+        let mut rebuilds = Vec::new();
         for mut job in std::mem::take(&mut self.jobs) {
             let text = job.output.lock().map(|output| output.clone()).unwrap_or_default();
             match job.child.try_wait() {
@@ -1598,6 +1716,12 @@ impl Runner {
                     if code == Some(0) {
                         finished.push(job.argv.clone());
                     }
+                    if code == Some(0)
+                        && let Some(step) = job.publish.take()
+                    {
+                        rebuilds.push((job.call, step, json!({ "command": job.argv.join(" "), "exit": code, "output": tail_chars(&all, MOST_OUTPUT) }), all));
+                        continue;
+                    }
                     answers.push(ToolResult {
                         call: job.call,
                         ok: code == Some(0),
@@ -1608,6 +1732,9 @@ impl Runner {
             }
         }
         self.jobs = kept;
+        for (call, (pipeline, chain, step), output, all) in rebuilds {
+            self.publish_rebuild(&call, pipeline, chain, step, output, all);
+        }
         for (call, tool, argv, then, before, spends) in next {
             if let Err(reason) = self.start(&call, &tool, argv, then, before, spends) {
                 answers.push(failed(&call, reason));
@@ -1847,6 +1974,120 @@ mod tests {
         assert!(!runs_skills(&argv(&["agent/python3", &*own("request.py"), "show"]), Some(&scripts), &project), "a lookalike interpreter got the keys");
         assert!(secret("OPENROUTER_API_KEY") && secret("fal_key_id") && secret("GITHUB_TOKEN") && !secret("SKILLS_SETUP") && !secret("PATH"));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Catches a script step rebuilt by hand left as a take nothing
+    /// publishes, which Skills then stops later work on: its first build is
+    /// published as its artifact, and a rebuild after its step changed as
+    /// the artifact's fix, on the same yes. Runs when SPUMCAKE_SKILLS_SCRIPTS
+    /// names the checkout's scripts.
+    #[test]
+    fn a_script_step_rebuilt_by_hand_is_published() {
+        let Ok(scripts) = std::env::var("SPUMCAKE_SKILLS_SCRIPTS") else { return };
+        let folder = std::env::temp_dir().join(format!("rebuild-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        for sub in ["library", "requests", "prompts/resources"] {
+            std::fs::create_dir_all(folder.join(sub)).unwrap();
+        }
+        std::fs::write(folder.join("prompts/resources/make.py"), "import sys, os, time\nos.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)\nopen(sys.argv[1], 'wb').write(b'\\x89PNG\\r\\n\\x1a\\n' + sys.argv[2].encode() + str(time.time()).encode())\n").unwrap();
+        let harness = |args: &[&str]| {
+            let out = Command::new("python3").arg(Path::new(&scripts).join("pipeline.py")).args(args).current_dir(&folder).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        harness(&["new", "001"]);
+        harness(&["element", "001", "the diner", "--kind", "place"]);
+        harness(&["chain", "001", "the diner", "--order", "01"]);
+        harness(&["step", "001", "the diner", "layout", "--order", "1", "--skill", "build-previs", "--endpoint", r#"{"kind": "script", "outputs": [".build/layout.png"]}"#, "--script", "python3 prompts/resources/make.py .build/layout.png layout", "--artifact", "the diner: layout"]);
+        harness(&["step", "001", "the diner", "composite", "--order", "2", "--skill", "build-animatic", "--endpoint", r#"{"kind": "script", "outputs": [".build/out.png"]}"#, "--script", "python3 prompts/resources/make.py .build/out.png composite", "--refs", r#"[{"artifact": "the diner: layout", "role": "the layout"}]"#, "--artifact", "the diner: composite"]);
+        let rebuild = |step: &str| {
+            let mut runner = Runner::default();
+            runner.assume_prerequisites(&folder);
+            let env = ScriptEnv { scripts: Some(PathBuf::from(&scripts)), ..ScriptEnv::default() };
+            if let Begun::Answered(answer) = runner.begin(&folder, env, "c1", "t", RERUN_STEP, &json!({ "pipeline": "001", "chain": "the diner", "step": step })) {
+                panic!("answered at once: {:?}", answer.output);
+            }
+            wait_until_asked(&mut runner);
+            assert!(runner.answer(true).is_none());
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(answer) = runner.poll().0.pop() {
+                    break answer;
+                }
+                assert!(start.elapsed().as_secs() < 60, "the rebuild never ended");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let canon = || harness(&["sql", "001", "SELECT file FROM artifact WHERE id='the diner: composite'", "--read-only"]).trim().to_string();
+        assert!(rebuild("layout").ok);
+        let first = rebuild("composite");
+        assert!(first.ok, "{:?}", first.output);
+        assert_eq!(canon(), first.output["published"]["file"].as_str().unwrap(), "the first build was not published as its artifact");
+        assert_eq!(first.output["published"]["fix"], false);
+        // Rebuilt again with nothing changed, it is published plainly, and
+        // Library shows it as the first build's next iteration, not a fix.
+        let again = rebuild("composite");
+        assert_eq!(again.output["published"]["fix"], false, "a rebuild of a step not out of date was marked a fix");
+        let assets = crate::assets::read_assets(Path::new(&scripts), &folder, &[], "001").unwrap();
+        let composite = assets.iter().find(|asset| asset.first == first.output["published"]["file"].as_str().unwrap()).expect("the first build is no asset");
+        assert_eq!(composite.files().count(), 2, "the rebuild is not the first build's iteration: {composite:?}");
+        assert!(!composite.iterations[0].fix);
+        assert_eq!(composite.canonical(), again.output["published"]["file"].as_str().unwrap());
+        // The layout rebuilt, so Skills outlines the composite made from it;
+        // its rebuild is the fix.
+        assert!(rebuild("layout").ok);
+        let second = rebuild("composite");
+        assert!(second.ok, "{:?}", second.output);
+        assert_eq!(second.output["published"]["fix"], true, "an outlined step's rebuild was not published as its fix: {:?}", second.output);
+        assert_eq!(canon(), second.output["published"]["file"].as_str().unwrap());
+        let log = std::fs::read_to_string(folder.join("pipeline/001/runs.jsonl")).unwrap();
+        assert!(log.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).any(|event| event["event"] == "publish" && event["fixes"] == again.output["published"]["file"]), "the rebuild does not fix the build before it: {log}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Catches Skills' own command-line words reaching the user when the
+    /// fix of the dependency chain is refused, in place of plain sentences.
+    /// Runs when SPUMCAKE_SKILLS_SCRIPTS names the checkout's scripts.
+    #[test]
+    fn a_refused_fix_says_why_in_plain_words() {
+        let Ok(scripts) = std::env::var("SPUMCAKE_SKILLS_SCRIPTS") else { return };
+        let folder = std::env::temp_dir().join(format!("fix-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        for sub in ["library", "requests"] {
+            std::fs::create_dir_all(folder.join(sub)).unwrap();
+        }
+        assert!(Command::new("python3").arg(Path::new(&scripts).join("pipeline.py")).args(["new", "001"]).current_dir(&folder).status().unwrap().success());
+        for (pipeline, said) in [("009", "This project has no pipeline 009."), ("001", FIX_NOTHING)] {
+            let mut runner = Runner::default();
+            runner.assume_prerequisites(&folder);
+            let env = ScriptEnv { scripts: Some(PathBuf::from(&scripts)), ..ScriptEnv::default() };
+            if let Begun::Answered(answer) = runner.begin(&folder, env, "c1", "t", FIX_CHAIN, &json!({ "pipeline": pipeline, "stand_in": true })) {
+                panic!("answered at once: {:?}", answer.output);
+            }
+            let start = std::time::Instant::now();
+            let answer = loop {
+                if let Some(answer) = runner.poll().0.pop() {
+                    break answer;
+                }
+                assert!(runner.asking().is_none(), "a fix of nothing asked a card");
+                assert!(start.elapsed().as_secs() < 60, "the fix was never answered");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            assert!(!answer.ok);
+            assert_eq!(answer.output["error"], said, "pipeline {pipeline}");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Catches a tool the runner offers the assistant that the window never
+    /// sends to it, as the fix of the dependency chain once was: it reached
+    /// no plan card and failed with no words.
+    #[test]
+    fn every_tool_the_runner_offers_is_routed_to_it() {
+        for tool in tools() {
+            assert!(is_runner_tool(&tool.name), "{} is offered but never routed to the runner", tool.name);
+        }
+        assert_eq!(failed("c1", " ").output["error"], STOPPED_WITHOUT_WORDS, "a failure with no reason has no words");
     }
 
     /// Catches a command that spends passed as a plain one through a
@@ -2311,3 +2552,5 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 }
+
+

@@ -36,7 +36,31 @@ pub(crate) struct Asset {
     pub outlined: bool,
     /// Whether Skills has no record to compare that artifact against.
     pub unverified: bool,
+    /// Its finishing, as plan.md's finishing rule has it: the canon made
+    /// from its artifact in a role naming its image, then what is made from
+    /// that, in order, such as "<shot>, 60 fps" and then "<shot>, 60 fps,
+    /// 4K". Shown under it, never folded into its iterations.
+    pub finishing: Vec<Finish>,
 }
+
+/// One finishing of an asset: its artifact, its file as published, and its
+/// seal and outline as an asset in use has them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Finish {
+    pub artifact: String,
+    pub file: String,
+    pub in_use: bool,
+    pub outlined: bool,
+    pub unverified: bool,
+}
+
+/// Canon made from another artifact as its finishing, by its `made_from`
+/// role: "the take it finishes", as Skills' generate-finished-shot
+/// publishes a retime or an upscale, or a role naming its image in Skills'
+/// own word, as a mix and Last order's own mixes store it. That word is
+/// matched case-sensitively, since a video model's numbered references are
+/// capitalised and never finishing.
+const FINISHING: &str = "SELECT json_object('source', source, 'artifact', artifact) FROM made_from WHERE role = 'the take it finishes' OR role GLOB '*picture*'"; // stored spelling
 
 impl Asset {
     /// Its canonical iteration: its latest.
@@ -68,7 +92,9 @@ fn read_iterations(folder: &Path) -> protocol::Iterations {
 /// out of date and unverified. Takes appear in the order their reports
 /// started, then the files only canon names.
 pub(crate) fn assets(folder: &Path, canon: &Canon, touches: &Value) -> Vec<Asset> {
-    let next = read_iterations(folder);
+    // A script step's rebuild is its artifact's next iteration, as canon
+    // says which step makes which artifact.
+    let next = read_iterations(folder).with_steps(canon.step_artifacts.iter().map(|((chain, step), artifact)| (chain.as_str(), step.as_str(), artifact.as_str())));
     let iterated: HashSet<&str> = next.iterated().map(|(file, _)| file).collect();
     // Each take, with the step its report names; and every file a report
     // names as a reference it sent, an asset too, outside any cell. Research
@@ -269,7 +295,41 @@ pub(crate) fn read_assets(scripts: &Path, folder: &Path, setup: &[(String, Strin
     let canon = crate::prompt_page::read_canon(scripts, folder, setup, pipeline)?;
     let printed = crate::prompt_page::script(scripts, folder, setup, "pipeline.py", &["touches", pipeline, "--json"])?;
     let touches: Value = serde_json::from_str(&printed).map_err(|error| format!("What is out of date could not be read: {error}"))?;
-    Ok(assets(folder, &canon, &touches))
+    let made = crate::prompt_page::script(scripts, folder, setup, "pipeline.py", &["sql", pipeline, FINISHING, "--read-only"]).unwrap_or_default();
+    let made: Vec<(String, String)> = made
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|row| Some((row.get("source")?.as_str()?.to_string(), row.get("artifact")?.as_str()?.to_string())))
+        .collect();
+    let mut found = assets(folder, &canon, &touches);
+    fill_finishing(&mut found, &made, &canon, &touches);
+    Ok(found)
+}
+
+/// Each asset in use's finishing, from what canon records as made from its
+/// artifact as its image, followed from one finishing to the next.
+pub(crate) fn fill_finishing(assets: &mut [Asset], made: &[(String, String)], canon: &Canon, touches: &Value) {
+    let listed = |key: &str| -> HashSet<String> { touches.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(|entry| entry.get("artifact").and_then(Value::as_str).map(String::from)).collect() };
+    let (out_of_date, unverified) = (listed("out_of_date"), listed("unverified"));
+    for asset in assets.iter_mut().filter(|asset| asset.in_use) {
+        let Some(artifact) = asset.artifact.clone() else { continue };
+        let mut from = vec![artifact.clone()];
+        let mut seen = HashSet::from([artifact]);
+        while !from.is_empty() {
+            let mut next = Vec::new();
+            for source in &from {
+                for (_, finished) in made.iter().filter(|(made_from, _)| made_from == source) {
+                    if !seen.insert(finished.clone()) {
+                        continue;
+                    }
+                    let Some(file) = canon.files.get(finished) else { continue };
+                    asset.finishing.push(Finish { artifact: finished.clone(), file: file.clone(), in_use: true, outlined: out_of_date.contains(finished), unverified: unverified.contains(finished) });
+                    next.push(finished.clone());
+                }
+            }
+            from = next;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -292,6 +352,11 @@ mod tests {
         let found = read_assets(&scripts, &project, &[], &pipeline).unwrap();
         let covered: HashSet<String> = found.iter().flat_map(|asset| asset.files().cloned().collect::<Vec<_>>()).collect();
         assert_eq!(covered.len(), 617, "Library covers {} files, where the port's inventory counts 617", covered.len());
+        // The final shot's finishing, in order, and none for a keyframe a
+        // video model took as its first numbered reference.
+        let finishing = |artifact: &str| found.iter().find(|asset| asset.in_use && asset.artifact.as_deref() == Some(artifact)).map(|asset| asset.finishing.iter().map(|finish| finish.artifact.as_str()).collect::<Vec<_>>()).unwrap_or_default();
+        assert_eq!(finishing("Last order: final shot"), ["Last order: final shot, mixed", "Last order: final shot, 60 fps, mixed", "Last order: final shot, 60 fps, 4K, mixed"]);
+        assert!(finishing("Otis: line keyframe, wiping").is_empty(), "a video model's reference was taken for finishing");
         fn walk(at: &Path, root: &Path, into: &mut Vec<String>) {
             for entry in std::fs::read_dir(at).into_iter().flatten().flatten() {
                 let path = entry.path();
@@ -404,6 +469,53 @@ mod tests {
         assert!(found[3].in_use && found[3].cell.is_none(), "a published resource no step makes was given a cell");
         assert!(!found[4].in_use && found[4].cell.is_none(), "a filed export was put in a cell, or in use");
         assert!(found[5].cell.is_none(), "a mix filed from a take was put in a cell");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Catches a new film's finishing left out because only Last order's
+    /// own roles were read: a retime and an upscale published as "the take
+    /// it finishes", then the mix from the upscale, are the final shot's
+    /// finishing, in order. Runs when SPUMCAKE_SKILLS_SCRIPTS names the
+    /// checkout's scripts.
+    #[test]
+    fn a_new_films_finishing_follows_its_shot() {
+        let Some(scripts) = std::env::var_os("SPUMCAKE_SKILLS_SCRIPTS") else { return };
+        let scripts = std::path::PathBuf::from(scripts);
+        let folder = std::env::temp_dir().join(format!("finishing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        for sub in ["library", "requests", "work"] {
+            std::fs::create_dir_all(folder.join(sub)).unwrap();
+        }
+        let skills = |script: &str, args: &[&str]| {
+            let out = std::process::Command::new("python3").arg(scripts.join(script)).args(args).current_dir(&folder).output().unwrap();
+            assert!(out.status.success(), "{script} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or("").trim().to_string()
+        };
+        skills("pipeline.py", &["new", "001"]);
+        skills("pipeline.py", &["element", "001", "the harbor", "--kind", "place"]);
+        skills("pipeline.py", &["chain", "001", "the final shot", "--order", "01"]);
+        skills("pipeline.py", &["step", "001", "the final shot", "final shot", "--order", "1", "--skill", "generate-shot", "--artifact", "Harbor: final shot"]);
+        let mut before: Option<(String, String)> = None;
+        for (name, artifact, role) in [("shot", "Harbor: final shot", ""), ("shot-60fps", "Harbor: final shot, 60 fps", "the take it finishes"), ("shot-4k", "Harbor: final shot, 60 fps, 4K", "the take it finishes"), ("shot-mixed", "Harbor: final shot, mixed", "the picture")] { // stored spelling
+            std::fs::write(folder.join(format!("work/{name}.mp4")), name).unwrap();
+            let source = format!("work/{name}.mp4");
+            let mut filing = vec!["resource", source.as_str(), "--name", name];
+            if let Some((_, file)) = &before {
+                filing.extend(["--from", file.as_str()]);
+            }
+            let file = skills("request.py", &filing);
+            let mut publishing = vec!["publish", "001", artifact, "--file", file.as_str(), "--chain", "the final shot"];
+            if let Some((from, _)) = &before {
+                publishing.extend(["--from", from.as_str(), role]);
+            }
+            skills("pipeline.py", &publishing);
+            before = Some((artifact.to_string(), file));
+        }
+        let found = read_assets(&scripts, &folder, &[], "001").unwrap();
+        let shot = found.iter().find(|asset| asset.in_use && asset.artifact.as_deref() == Some("Harbor: final shot")).expect("the final shot is no asset in use");
+        let finishing: Vec<&str> = shot.finishing.iter().map(|finish| finish.artifact.as_str()).collect();
+        assert_eq!(finishing, ["Harbor: final shot, 60 fps", "Harbor: final shot, 60 fps, 4K", "Harbor: final shot, mixed"]);
+        assert!(shot.finishing.iter().all(|finish| finish.in_use));
         let _ = std::fs::remove_dir_all(&folder);
     }
 

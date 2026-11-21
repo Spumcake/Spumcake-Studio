@@ -895,23 +895,41 @@ const NO_MIX_RECORD: &str = "This film has no record of what it was mixed from, 
 /// words when it does.
 fn iteration_warning(place: &Place, path: &str) -> Result<Option<(String, String)>, String> {
     let assets = assets_of(place)?;
-    let asset = asset_at(assets.clone(), path)?;
-    let Some(artifact) = asset.artifact.clone().filter(|_| asset.in_use) else { return Ok(None) };
+    // A step's document, saved as its next version, is warned of as a take
+    // in use is: by what was made from it.
+    let document = document_at(place, path)?;
+    let asset = match &document {
+        Some(_) => None,
+        None => Some(asset_at(assets.clone(), path)?),
+    };
+    let Some(artifact) = document.clone().or_else(|| asset.as_ref().and_then(|asset| asset.artifact.clone().filter(|_| asset.in_use))) else { return Ok(None) };
     let reached: Value = serde_json::from_str(&place.script("pipeline.py", &["touches", &place.pipeline, "--artifact", &artifact, "--json"])?).map_err(|error| format!("What uses it could not be read: {error}"))?;
     let reached: Vec<&str> = reached.get("artifacts").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|reached| *reached != artifact).collect();
     let made: Vec<&crate::assets::Asset> = assets.iter().filter(|other| other.in_use && other.artifact.as_deref().is_some_and(|other| reached.contains(&other))).collect();
-    if made.is_empty() {
+    // Written documents made from it are other work too, each in its step's
+    // cell.
+    let canon = crate::prompt_page::read_canon(&place.scripts, &place.folder, &place.vars, &place.pipeline)?;
+    let steps: Vec<Vec<String>> = place.rows("SELECT chain, ord, name, artifact FROM step")?;
+    let documents: Vec<(Option<(String, i64)>, &str)> = reached
+        .iter()
+        .filter(|reached| canon.files.get(**reached).is_some_and(|file| protocol::canon::kind_of_file(file) == Some(protocol::canon::DOCUMENT_KIND)))
+        .map(|reached| {
+            let cell = steps.iter().find(|row| row.get(3).map(String::as_str) == Some(*reached)).and_then(|row| Some((row.first()?.clone(), row.get(1)?.trim().parse::<i64>().ok()?)));
+            (cell, *reached)
+        })
+        .collect();
+    if made.is_empty() && documents.is_empty() {
         return Ok(None);
     }
     // Each cell once, by its chain and place, named as its recipe shows it.
     let titles: HashMap<String, String> = place.rows("SELECT name, title FROM chain")?.into_iter().filter_map(|row| Some((row.first()?.clone(), row.get(1).cloned().unwrap_or_default()))).collect();
-    let steps: Vec<Vec<String>> = place.rows("SELECT chain, ord, name FROM step")?;
     let mut cells: Vec<(String, String)> = Vec::new();
     let mut seen: Vec<(String, i64)> = Vec::new();
-    for other in &made {
-        let Some((chain, order)) = other.cell.clone() else {
+    let work = made.iter().map(|other| (other.cell.clone(), other.artifact.as_deref())).chain(documents.iter().map(|(cell, artifact)| (cell.clone(), Some(*artifact))));
+    for (cell, artifact) in work {
+        let Some((chain, order)) = cell else {
             // A cell with no place in a chain, by its artifact's own name.
-            if let Some(name) = other.artifact.as_deref().and_then(|artifact| artifact.split_once(": ").map(|(_, role)| crate::prompt_page::alternative_of(role).0.to_string())) {
+            if let Some(name) = artifact.and_then(|artifact| artifact.split_once(": ").map(|(_, role)| crate::prompt_page::alternative_of(role).0.to_string())) {
                 if !cells.iter().any(|(_, known)| *known == name) {
                     cells.push((String::new(), name));
                 }
@@ -926,10 +944,21 @@ fn iteration_warning(place: &Place, path: &str) -> Result<Option<(String, String
         let title = titles.get(&chain).filter(|title| !title.trim().is_empty()).cloned().unwrap_or(chain);
         cells.push((title, step));
     }
-    let take = take_number(place, &asset.first).map_or_else(|| String::from("This take"), |number| format!("Take {number}"));
-    let warning = format!("{take} is in use as a dependency, and new iterations would break canonical consistency.");
+    let warning = match &asset {
+        Some(asset) => {
+            let take = take_number(place, &asset.first).map_or_else(|| String::from("This take"), |number| format!("Take {number}"));
+            format!("{take} is in use as a dependency, and new iterations would break canonical consistency.")
+        }
+        None => String::from(DOCUMENT_IN_USE),
+    };
     let cells = cell_names(&cells);
-    let made_from = if made.len() == 1 { format!("1 take in {cells} was made from it.") } else { format!("{} takes in {cells} were made from it.", made.len()) };
+    let made_from = match (made.len(), documents.len()) {
+        (1, 0) => format!("1 take in {cells} was made from it."),
+        (takes, 0) => format!("{takes} takes in {cells} were made from it."),
+        (0, 1) => format!("1 document in {cells} was made from it."),
+        (0, documents) => format!("{documents} documents in {cells} were made from it."),
+        (takes, documents) => format!("{} and {} in {cells} were made from it.", counted(takes, "take"), counted(documents, "document")),
+    };
     Ok(Some((warning, made_from)))
 }
 
@@ -961,6 +990,9 @@ fn cell_names(cells: &[(String, String)]) -> String {
 /// version, naming the artifact itself, so Skills records it as an edit.
 /// Studio commits nothing. Returns the file filed.
 fn save_iteration(place: &Place, path: &str, source: &str) -> Result<Option<String>, String> {
+    if let Some(artifact) = document_at(place, path)? {
+        return save_document(place, &artifact, path, source).map(Some);
+    }
     let asset = asset_at(assets_of(place)?, path)?;
     let latest = asset.canonical().to_string();
     let in_use = asset.artifact.clone().filter(|_| asset.in_use);
@@ -1000,6 +1032,57 @@ fn save_iteration(place: &Place, path: &str, source: &str) -> Result<Option<Stri
         place.script("pipeline.py", &args)?;
     }
     Ok(Some(filed))
+}
+
+/// "1 take" or "3 takes".
+fn counted(count: usize, noun: &str) -> String {
+    if count == 1 { format!("1 {noun}") } else { format!("{count} {noun}s") }
+}
+
+/// What a Save on a step's document warns of when other work was made
+/// from it.
+const DOCUMENT_IN_USE: &str = "This document is in use as a dependency, and a new version would break canonical consistency.";
+const DOCUMENT_NOT_SAVED: &str = "The document could not be saved.";
+
+/// The step artifact a document is, when `path` is a written document canon
+/// publishes as one: never a reference asset, so never an iteration.
+fn document_at(place: &Place, path: &str) -> Result<Option<String>, String> {
+    if protocol::canon::kind_of_file(path) != Some(protocol::canon::DOCUMENT_KIND) {
+        return Ok(None);
+    }
+    let canon = crate::prompt_page::read_canon(&place.scripts, &place.folder, &place.vars, &place.pipeline)?;
+    Ok(canon.files.iter().find(|(_, file)| *file == path).map(|(artifact, _)| artifact.clone()))
+}
+
+/// A step's document saved as its artifact's next version: the edit filed
+/// from the version it was written over, with what that version was made
+/// from, and published in its place. A document is never an iteration, so
+/// it is filed `--from` the earlier version, never `--iterates` it.
+fn save_document(place: &Place, artifact: &str, path: &str, source: &str) -> Result<String, String> {
+    let canon = crate::prompt_page::read_canon(&place.scripts, &place.folder, &place.vars, &place.pipeline)?;
+    let sources: Vec<(String, String)> = version_sources(place, artifact, path).unwrap_or_default().into_iter().filter(|(name, _)| name != artifact && canon.files.contains_key(name)).collect();
+    let stem = Path::new(source).file_stem().map(|stem| stem.to_string_lossy().to_string()).unwrap_or_else(|| String::from("document"));
+    let mut printed = Err(String::new());
+    for n in 1..10 {
+        let name = if n == 1 { stem.clone() } else { format!("{stem}-{n}") };
+        let mut args: Vec<&str> = vec!["resource", source, "--name", name.as_str(), "--from", path];
+        for (name, _) in &sources {
+            args.extend(["--from", canon.files[name].as_str()]);
+        }
+        printed = place.script("request.py", &args);
+        if !printed.as_ref().is_err_and(|error| error.contains("refusing to overwrite")) {
+            break;
+        }
+    }
+    let printed = printed.map_err(|_| String::from(DOCUMENT_NOT_SAVED))?;
+    let filed = printed.lines().rev().map(str::trim).find(|line| !line.is_empty()).map(String::from).ok_or(DOCUMENT_NOT_SAVED)?;
+    let chain = chain_of(place, artifact)?.unwrap_or_default();
+    let mut args: Vec<&str> = vec!["publish", place.pipeline.as_str(), artifact, "--file", filed.as_str(), "--chain", chain.as_str()];
+    for (name, role) in &sources {
+        args.extend(["--from", name.as_str(), role.as_str()]);
+    }
+    place.script("pipeline.py", &args).map_err(|_| String::from(DOCUMENT_NOT_SAVED))?;
+    Ok(filed)
 }
 
 impl HostWindow {
@@ -1681,6 +1764,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
+    /// Catches a step's document saved as an iteration, or not published:
+    /// Save on it files the edit from the version it was written over and
+    /// publishes it as its artifact's next version, never an iteration, and
+    /// asks nothing when nothing was made from it. Runs when
+    /// SPUMCAKE_SKILLS_SCRIPTS names the checkout's scripts.
+    #[test]
+    fn a_documents_save_is_its_next_version_never_an_iteration() {
+        let Ok(scripts) = std::env::var("SPUMCAKE_SKILLS_SCRIPTS") else { return };
+        let folder = std::env::temp_dir().join(format!("document-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        for sub in ["library", "requests", "work"] {
+            std::fs::create_dir_all(folder.join(sub)).unwrap();
+        }
+        let skills = |script: &str, args: &[&str]| {
+            let out = Command::new("python3").arg(Path::new(&scripts).join(script)).args(args).current_dir(&folder).output().unwrap();
+            assert!(out.status.success(), "{script} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        skills("pipeline.py", &["new", "001"]);
+        skills("pipeline.py", &["element", "001", "the diner", "--kind", "place"]);
+        skills("pipeline.py", &["chain", "001", "the story", "--order", "01"]);
+        skills("pipeline.py", &["step", "001", "the story", "beat sheet", "--order", "1", "--skill", "write-beat-sheet", "--artifact", "the diner: beat sheet"]);
+        std::fs::write(folder.join("work/beats.md"), "# Beats\n").unwrap();
+        let first = skills("request.py", &["resource", "work/beats.md", "--name", "beats"]).lines().last().unwrap().trim().to_string();
+        skills("pipeline.py", &["publish", "001", "the diner: beat sheet", "--file", &first, "--chain", "the story"]);
+        let place = Place { folder: folder.clone(), scripts: PathBuf::from(&scripts), vars: Vec::new(), pipeline: String::from("001") };
+        assert_eq!(iteration_warning(&place, &first), Ok(None), "a Save on a document nothing was made from warned");
+        std::fs::write(folder.join("work/beats-2.md"), "# Beats\nThe bell rings.\n").unwrap();
+        let saved = save_iteration(&place, &first, "work/beats-2.md").unwrap().expect("nothing was filed");
+        let canon = crate::prompt_page::read_canon(&place.scripts, &folder, &[], "001").unwrap();
+        assert_eq!(canon.files.get("the diner: beat sheet"), Some(&saved), "the Save was not published as the document's next version");
+        let records = std::fs::read_to_string(folder.join("prompts/resources/records.jsonl")).unwrap();
+        let filed: Value = records.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find(|record| record["file"] == saved.as_str()).unwrap();
+        assert!(filed.get("iterates").is_none(), "a document was filed as an iteration: {filed}");
+        assert_eq!(filed["inputs"][0]["file"], first.as_str(), "the edit was not filed from the version it was written over");
+        let logs = std::fs::read_to_string(folder.join("pipeline/001/runs.jsonl")).unwrap();
+        assert!(protocol::Iterations::from_text(&records, &[&logs]).next(&first).is_empty(), "the document's new version reads as an iteration");
+        // A shot list written from it is other work, so the next Save warns.
+        skills("pipeline.py", &["step", "001", "the story", "shot list", "--order", "2", "--skill", "write-shot-list", "--artifact", "the diner: shot list"]);
+        std::fs::write(folder.join("work/shots.md"), "# Shots\n").unwrap();
+        let shots = skills("request.py", &["resource", "work/shots.md", "--name", "shots", "--from", &saved]).lines().last().unwrap().trim().to_string();
+        skills("pipeline.py", &["publish", "001", "the diner: shot list", "--file", &shots, "--chain", "the story", "--from", "the diner: beat sheet", "the beats"]);
+        let (warning, made_from) = iteration_warning(&place, &saved).unwrap().expect("a Save on a document a shot list was written from gave no warning");
+        assert_eq!(warning, DOCUMENT_IN_USE);
+        assert!(made_from.starts_with("1 document in "), "{made_from}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     /// Catches the warning naming cells by their steps' lowercase names, as
     /// "start frame, from the pre-vis, final shot", rather than as their
     /// recipes show them, "Shot 12 and Shot 13", or listing them all.
@@ -1701,3 +1832,4 @@ mod tests {
         }
     }
 }
+
