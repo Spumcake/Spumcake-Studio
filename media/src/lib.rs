@@ -1,5 +1,6 @@
 //! Video, sound, and encoding for the workspaces that play and write them:
-//! the Storyboard Generator and the Video Generator, as `draw` is shared.
+//! the Storyboard Generator, the Video Generator, and Recipe Creation's
+//! Audio cell, as `draw` is shared; and a sound's waveform (`waveform`).
 //! Never used by the host, which only draws the raw frames a workspace
 //! writes. Its interface is the lifecycle contract's "Media: one shared
 //! library", in the team repository; the Image and Video role session
@@ -12,6 +13,7 @@ mod player;
 mod seeker;
 mod sound;
 mod video;
+pub mod waveform;
 
 pub use encode::{Encoder, Settings};
 pub use frames::{write_frame, write_png};
