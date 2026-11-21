@@ -59,6 +59,19 @@ pub struct Cell {
     pub step: Option<StepRef>,
 }
 
+/// Where a cell ran, as a step brought from it is to run: Studio's
+/// `endpoint`, its `model` and `settings`, and the cell's `kind`, which with
+/// its references decide the request Skills makes there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunsAs {
+    pub endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<serde_json::Value>,
+    pub kind: String,
+}
+
 /// One chain step in a project's `canon.sql`, by its chain and step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRef {

@@ -918,6 +918,45 @@ fn recipe(window: &mut Window) {
     window.step();
 }
 
+/// A click above a scrolled recipe, on the toolbar's side of it, never
+/// selects a cell scrolled out under it: Run then acts on the cell the user
+/// chose, never on one hidden from them, as Last order's port found with a
+/// script step's Run planning the step above it.
+#[test]
+fn a_click_above_a_scrolled_recipe_selects_no_hidden_cell() {
+    let dir = scratch("hidden");
+    let stand_in = StandIn::start(vec![text_reply(PIECE)]);
+    let mut window = project_window(apps(), &stand_in, &dir);
+    recipe(&mut window);
+    for _ in 0..12 {
+        command(&mut window, "recipe-creation", "add_cell");
+    }
+    window.until(|app| recipe_cells(app).len() == 13);
+    let cells = recipe_cells(&window.app);
+    let chosen = cells.last().unwrap().id.clone();
+    window.until(|app| selected_cell(app).as_deref() == Some(chosen.as_str()));
+    let list = window.app.board.drop_rect.expect("the recipe was not drawn");
+    let above = egui::pos2(list.center().x, list.top() - 8.0);
+    // Scrolled until a cell's card passes under the point above the list.
+    let mut hidden = None;
+    for _ in 0..80 {
+        window.events.push(egui::Event::PointerMoved(list.center()));
+        window.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -25.0), phase: egui::TouchPhase::Move, modifiers: Default::default() });
+        window.step();
+        hidden = cells.iter().find(|cell| cell.id != chosen && window.app.board.cards.iter().any(|(id, card)| id == &cell.id && card.contains(above))).map(|cell| cell.id.clone());
+        if hidden.is_some() {
+            break;
+        }
+    }
+    assert!(hidden.is_some(), "no cell scrolled under the point above the list");
+    click(&mut window, above);
+    for _ in 0..5 {
+        window.step();
+    }
+    assert_eq!(selected_cell(&window.app).as_deref(), Some(chosen.as_str()), "a click outside the list selected the hidden cell {hidden:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// N-5. A version holds the prompt that ran: an edit made while the run
 /// streams goes to the cell, not to the version.
 #[test]

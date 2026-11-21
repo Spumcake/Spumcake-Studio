@@ -3,6 +3,7 @@ mod assets;
 mod ask;
 mod canvas;
 mod cells;
+mod chain_cells;
 mod chat;
 mod deliver_card;
 mod dialogs;

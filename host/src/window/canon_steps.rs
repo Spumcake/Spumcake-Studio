@@ -81,10 +81,13 @@ fn plain_name(name: &str) -> bool {
 pub(crate) struct StepFields {
     pub script: Option<String>,
     pub refs: Option<String>,
+    pub template: Option<String>,
     pub order: Option<u32>,
     pub skill: Option<String>,
     pub artifact: Option<String>,
     pub endpoint: Option<String>,
+    /// Where a brought cell ran, recorded as `endpoint` once resolved.
+    pub runs_as: Option<protocol::RunsAs>,
 }
 
 /// The `pipeline.py step` command that sets only what is given, so it
@@ -108,6 +111,9 @@ pub(crate) fn step_command(pipeline: &str, step: &StepRef, fields: &StepFields) 
     }
     if let Some(refs) = &fields.refs {
         argv.extend([String::from("--refs"), refs.clone()]);
+    }
+    if let Some(template) = &fields.template {
+        argv.extend([String::from("--template"), template.clone()]);
     }
     argv
 }
@@ -213,6 +219,28 @@ impl HostWindow {
             if let (Some(script), Some(checkout)) = (&fields.script, env.scripts.as_ref().and_then(|scripts| scripts.parent())) {
                 fields.script = Some(with_checkout(script, checkout));
             }
+            // A cell brought into a chain runs where it ran: Studio's
+            // endpoint, recorded as the request Skills makes there.
+            if let Some(runs_as) = fields.runs_as.take() {
+                match crate::prompt_page::step_endpoint(&self.settings, &runs_as, fields.refs.as_deref()) {
+                    Ok(endpoint) => fields.endpoint = Some(endpoint),
+                    Err(reason) => {
+                        self.send(app, HostMessage::StepEdited { id, error: Some(reason) });
+                        continue;
+                    }
+                }
+            }
+            // pipeline.py reads a template that starts with "@" as a file's
+            // name, so such a prompt is given as a file holding it.
+            if let Some(template) = fields.template.clone().filter(|template| template.starts_with('@')) {
+                match crate::prompt_page::write_template(&folder, &template) {
+                    Ok(file) => fields.template = Some(format!("@{file}")),
+                    Err(reason) => {
+                        self.send(app, HostMessage::StepEdited { id, error: Some(reason) });
+                        continue;
+                    }
+                }
+            }
             let command = step_command(&pipeline, &step, &fields);
             if let Err(reason) = self.runner.run_now(&folder, env, &edit_call(app, &id), &command) {
                 self.send(app, HostMessage::StepEdited { id, error: Some(reason) });
@@ -272,6 +300,9 @@ mod tests {
         assert_eq!(step_command("002", &step, &refs), ["pipeline.py", "step", "002", "the animatic", "animatic", "--refs", "[]"]);
         let new = StepFields { order: Some(1), skill: Some("build-animatic".into()), artifact: Some("The Last Signal: animatic".into()), ..script.clone() };
         assert_eq!(step_command("002", &step, &new)[5..9], ["--order", "1", "--skill", "build-animatic"]);
+        // A cell added to a chain brings its prompt as the step's template.
+        let template = StepFields { template: Some("The keeper at the counter.".into()), ..Default::default() };
+        assert_eq!(step_command("002", &step, &template), ["pipeline.py", "step", "002", "the animatic", "animatic", "--template", "The keeper at the counter."]);
     }
 
     /// Catches a recorded script that names Skills' scripts by a variable
