@@ -413,12 +413,10 @@ pub(crate) struct Fix {
     scripts: PathBuf,
     pipeline: String,
     steps: Vec<FixStep>,
-    /// What is out of date but made by no step, such as a mix filed by
-    /// hand: named on the card as not fixed here.
-    not_fixed: Vec<String>,
-    /// What a step makes from those, or from what is made from them: left
-    /// off the card, since remaking it would leave it out of date, and named.
-    waiting: Vec<String>,
+    /// What is out of date that this fix leaves, each named on the card:
+    /// made by no step, such as a mix filed by hand; made by a builder; or
+    /// made from either, since remaking it would leave it out of date.
+    left: Left,
     /// The steps whose request is still at its endpoint: collected, never
     /// made again.
     collected: Vec<String>,
@@ -430,15 +428,9 @@ pub(crate) struct Fix {
 }
 
 impl Fix {
-    /// What is out of date that this fix leaves, made by no step.
-    pub(crate) fn not_fixed(&self) -> &[String] {
-        &self.not_fixed
-    }
-
-    /// What is out of date that this fix leaves, made from what no step
-    /// makes.
-    pub(crate) fn waiting(&self) -> &[String] {
-        &self.waiting
+    /// What is out of date that this fix leaves, and why.
+    pub(crate) fn left(&self) -> &Left {
+        &self.left
     }
 
     /// The card's lines for the steps whose request is still at its
@@ -526,6 +518,24 @@ pub(crate) const STOPPED_WITHOUT_WORDS: &str = "It stopped without saying why.";
 /// The approved take refusal for anything else, as Use this take says it.
 const TAKE_NOT_PUBLISHED: &str = "The take could not be put in use.";
 
+/// What a rebuild comes to once what uses its artifact is read: asked
+/// first when other work uses it, published when nothing does, and, when
+/// that could not be read, never published unwarned: it stays a take, and
+/// says why.
+fn rebuild_end(call: String, tool: String, warning: Result<Option<(String, String)>, String>, rebuild: Rebuild) -> TaskEnd {
+    match warning {
+        Ok(Some((warning, made_from))) => TaskEnd::Ask(Asking::Rebuild { call, tool, warning, made_from, rebuild }),
+        Ok(None) => TaskEnd::Answer(publish_rebuilt(&call, rebuild)),
+        Err(reason) => {
+            let mut output = rebuild.output;
+            output["error"] = json!(REBUILD_UNWARNED.replace("<artifact>", &rebuild.step.artifact));
+            output["detail"] = json!(reason);
+            output["take"] = json!(rebuild.take);
+            TaskEnd::Answer(ToolResult { call, ok: false, output, images: Vec::new() })
+        }
+    }
+}
+
 /// A rebuilt script step's take published as its artifact's next version.
 fn publish_rebuilt(call: &str, rebuild: Rebuild) -> ToolResult {
     let Rebuild { scripts, cwd, vars, pipeline, step, take, outlined, mut output } = rebuild;
@@ -574,6 +584,11 @@ const FIX_NOT_COLLECTED: &str = "<artifact>'s request is still at its endpoint a
 const FIX_PLAN_CHANGED: &str = "<artifact>'s plan changed by more than the fixes before it, so the fix stopped there.";
 const FIX_NOT_MADE: &str = "<artifact> could not be made again, so the fix stopped there.";
 const FIX_NO_FILE: &str = "<artifact> was made again but gave no file, so the fix stopped there.";
+/// A rebuild by hand whose artifact's users could not be read, so it was
+/// not put in use unwarned.
+const REBUILD_UNWARNED: &str = "What uses <artifact> could not be read, so its rebuild was kept as a take, not put in use.";
+const FIX_BUILDERS: &str = "Made by a builder whose inputs aren't refilled, so not fixed here: <artifacts>.";
+const FIX_AFTER_BUILDERS: &str = "Made from a builder's output, so also left: <artifacts>.";
 const FIX_NOT_PUBLISHED: &str = "<artifact>'s new take could not be put in use as its fix, so the fix stopped there.";
 
 /// The steps to fix: each step whose artifact Skills finds out of date and
@@ -581,13 +596,13 @@ const FIX_NOT_PUBLISHED: &str = "<artifact>'s new take could not be put in use a
 /// each is made from, so a step runs after every fix it refers to, and in
 /// chain order where that leaves a choice; and what is out of date but made
 /// by no step.
-fn steps_to_fix(scripts: &Path, cwd: &Path, vars: &[(String, String)], pipeline: &str) -> Result<(Vec<(String, String, String, Vec<String>)>, Vec<String>, Vec<String>), String> {
+fn steps_to_fix(scripts: &Path, cwd: &Path, vars: &[(String, String)], pipeline: &str) -> Result<(Vec<(String, String, String, Vec<String>)>, Left), String> {
     // Skills' own words never reach the user: a pipeline the project does
     // not have, or anything else that keeps what is out of date unread.
     let unread = |said: String| if said.starts_with("no pipeline") { FIX_NO_PIPELINE.replace("<pipeline>", pipeline) } else { String::from(FIX_UNREAD) };
     let touches: Value = serde_json::from_str(&skills_run(&skills_argv(scripts, "pipeline.py", &["touches", pipeline, "--json"]), cwd, vars).map_err(unread)?).map_err(|_| String::from(FIX_UNREAD))?;
     let stale: Vec<&str> = touches.get("out_of_date").and_then(Value::as_array).into_iter().flatten().filter_map(|entry| entry.get("artifact").and_then(Value::as_str)).collect();
-    let query = "SELECT json_array(c.ord, s.ord, s.chain, s.name, s.artifact, s.refs) FROM step s JOIN chain c ON c.name = s.chain WHERE s.artifact IS NOT NULL AND s.artifact != ''";
+    let query = "SELECT json_array(c.ord, s.ord, s.chain, s.name, s.artifact, s.refs, s.script IS NOT NULL AND s.script != '') FROM step s JOIN chain c ON c.name = s.chain WHERE s.artifact IS NOT NULL AND s.artifact != ''";
     let mut steps: Vec<FixOrder> = skills_run(&skills_argv(scripts, "pipeline.py", &["sql", pipeline, query, "--read-only"]), cwd, vars).map_err(unread)?
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -595,14 +610,21 @@ fn steps_to_fix(scripts: &Path, cwd: &Path, vars: &[(String, String)], pipeline:
             let text = |index: usize| row.get(index).and_then(Value::as_str).map(String::from);
             let refs: Vec<Value> = text(5).and_then(|refs| serde_json::from_str(&refs).ok()).unwrap_or_default();
             let uses = refs.iter().filter_map(|reference| reference.get("artifact").and_then(Value::as_str).map(String::from)).collect();
-            Some(FixOrder { place: (row.get(0)?.as_i64().unwrap_or(99), row.get(1)?.as_i64().unwrap_or(99)), chain: text(2)?, step: text(3)?, artifact: text(4)?, uses })
+            let builder = row.get(6).is_some_and(|builder| builder.as_i64() == Some(1) || builder.as_bool() == Some(true));
+            Some(FixOrder { place: (row.get(0)?.as_i64().unwrap_or(99), row.get(1)?.as_i64().unwrap_or(99)), chain: text(2)?, step: text(3)?, artifact: text(4)?, uses, builder })
         })
         .collect();
     let made_by_a_step: Vec<String> = steps.iter().map(|step| step.artifact.clone()).collect();
     steps.retain(|step| stale.contains(&step.artifact.as_str()));
     let not_fixed: Vec<String> = stale.iter().filter(|artifact| !made_by_a_step.iter().any(|made| made == *artifact)).map(|artifact| artifact.to_string()).collect();
     let (steps, waiting) = leave_waiting(steps, &not_fixed);
-    Ok((fix_order(steps), not_fixed, waiting))
+    // A builder reads its inputs by path from its own files, so running it
+    // again would make what it made before: it is listed apart and keeps
+    // its outline, and what is made from it waits with it.
+    let (builders, steps): (Vec<FixOrder>, Vec<FixOrder>) = steps.into_iter().partition(|step| step.builder);
+    let builders: Vec<String> = builders.into_iter().map(|step| step.artifact).collect();
+    let (steps, after_builders) = leave_waiting(steps, &builders);
+    Ok((fix_order(steps), Left { not_fixed, waiting, builders, after_builders }))
 }
 
 /// The steps a fix can make whole, and the artifacts of those it leaves: a
@@ -628,6 +650,42 @@ struct FixOrder {
     step: String,
     artifact: String,
     uses: Vec<String>,
+    /// Its step runs a builder, a script whose inputs are not filled from
+    /// canon.
+    builder: bool,
+}
+
+/// What a fix leaves out of date, and why, each named on its card.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Left {
+    /// Made by no step.
+    pub not_fixed: Vec<String>,
+    /// Made from what no step makes.
+    pub waiting: Vec<String>,
+    /// Made by a builder, whose inputs a fix does not fill again.
+    pub builders: Vec<String>,
+    /// Made from a builder's output.
+    pub after_builders: Vec<String>,
+}
+
+impl Left {
+    /// Its lines, as the card and a refusal say them.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if !self.not_fixed.is_empty() {
+            lines.push(not_fixed_line(&self.not_fixed));
+        }
+        if !self.waiting.is_empty() {
+            lines.push(waiting_line(&self.waiting));
+        }
+        if !self.builders.is_empty() {
+            lines.push(FIX_BUILDERS.replace("<artifacts>", &self.builders.join(", ")));
+        }
+        if !self.after_builders.is_empty() {
+            lines.push(FIX_AFTER_BUILDERS.replace("<artifacts>", &self.after_builders.join(", ")));
+        }
+        lines
+    }
 }
 
 /// The steps in the order of what each is made from: a step comes after
@@ -1193,16 +1251,10 @@ impl Runner {
                 }
                 let (cwd, vars, call_name, tool_name) = (folder.to_path_buf(), env.vars.clone(), call.to_string(), tool.to_string());
                 return self.plan_later(call, move || {
-                    let (found, not_fixed, waiting) = steps_to_fix(&scripts, &cwd, &vars, &pipeline)?;
-                    if found.is_empty() && not_fixed.is_empty() {
-                        return Err(String::from(FIX_NOTHING));
-                    }
+                    let (found, left) = steps_to_fix(&scripts, &cwd, &vars, &pipeline)?;
                     if found.is_empty() {
-                        let mut said = not_fixed_line(&not_fixed);
-                        if !waiting.is_empty() {
-                            said = format!("{said} {}", waiting_line(&waiting));
-                        }
-                        return Err(said);
+                        let lines = left.lines();
+                        return Err(if lines.is_empty() { String::from(FIX_NOTHING) } else { lines.join(" ") });
                     }
                     let (mut plans, mut steps, mut fixed) = (Vec::new(), Vec::new(), Vec::new());
                     let pending = pending_requests(&cwd);
@@ -1232,7 +1284,7 @@ impl Runner {
                         steps.push(FixStep { chain, step, artifact: artifact.clone(), hash, collect: None, plan: Some(plans.len() - 1) });
                         fixed.push(artifact);
                     }
-                    Ok(Asking::Plans { call: call_name, tool: tool_name, plans, runs: Vec::new(), stand_in: plan_stand_in, fix: Some(Fix { scripts, pipeline, steps, not_fixed, waiting, collected, left_pending }) })
+                    Ok(Asking::Plans { call: call_name, tool: tool_name, plans, runs: Vec::new(), stand_in: plan_stand_in, fix: Some(Fix { scripts, pipeline, steps, left, collected, left_pending }) })
                 });
             }
             _ => return Begun::Answered(failed(call, "No such tool.")),
@@ -1365,12 +1417,9 @@ impl Runner {
                 .ok()
                 .and_then(|printed| serde_json::from_str::<Value>(&printed).ok())
                 .is_some_and(|touches| touches["out_of_date"].as_array().into_iter().flatten().any(|entry| entry["artifact"] == artifact.as_str()));
-            let warning = crate::window::rebuild_warning(&scripts, &cwd, &vars, &pipeline, &artifact).ok().flatten();
+            let warning = crate::window::rebuild_warning(&scripts, &cwd, &vars, &pipeline, &artifact);
             let rebuild = Rebuild { scripts, cwd, vars, pipeline, step: FixStep { chain, step, artifact, hash: String::new(), collect: None, plan: None }, take, outlined, output };
-            match warning {
-                Some((warning, made_from)) => TaskEnd::Ask(Asking::Rebuild { call: answered, tool, warning, made_from, rebuild }),
-                None => TaskEnd::Answer(publish_rebuilt(&answered, rebuild)),
-            }
+            rebuild_end(answered, tool, warning, rebuild)
         });
     }
 
@@ -1384,7 +1433,7 @@ impl Runner {
         // Planned again as a stand-in only when the fix was asked as one.
         let plan_stand_in = stand_in && !self.always_stand_in;
         self.spawn(call, move |stop| {
-            let Fix { scripts, pipeline, steps, not_fixed, waiting, left_pending, .. } = fix;
+            let Fix { scripts, pipeline, steps, left, left_pending, .. } = fix;
             let mut published: HashMap<String, String> = HashMap::new();
             let mut done: Vec<Value> = Vec::new();
             // Where it stopped: a plain sentence for the user, and what
@@ -1469,11 +1518,17 @@ impl Runner {
                 done.push(json!({ "artifact": step.artifact, "chain": step.chain, "step": step.step, "file": take }));
             }
             let mut output = json!({ "fixed": done });
-            if !not_fixed.is_empty() {
-                output["made_by_no_step"] = json!(not_fixed);
+            if !left.not_fixed.is_empty() {
+                output["made_by_no_step"] = json!(left.not_fixed);
             }
-            if !waiting.is_empty() {
-                output["made_from_what_no_step_makes"] = json!(waiting);
+            if !left.waiting.is_empty() {
+                output["made_from_what_no_step_makes"] = json!(left.waiting);
+            }
+            if !left.builders.is_empty() {
+                output["made_by_a_builder_not_refilled"] = json!(left.builders);
+            }
+            if !left.after_builders.is_empty() {
+                output["made_from_a_builders_output"] = json!(left.after_builders);
             }
             if !left_pending.is_empty() {
                 output["made_again_though_still_at_its_endpoint"] = json!(left_pending);
@@ -1916,7 +1971,7 @@ mod tests {
         let found = pending_requests(&folder);
         assert_eq!(found.get(&(String::from("the final shot"), String::from("final shot"))).map(|(id, _)| id.as_str()), Some("shot-1"));
         assert_eq!(found.len(), 1, "a failed or cancelled request was taken for one still waiting: {found:?}");
-        let fix = Fix { scripts: PathBuf::new(), pipeline: String::from("002"), steps: Vec::new(), not_fixed: Vec::new(), waiting: Vec::new(), collected: vec![String::from("final shot")], left_pending: vec![String::from("retime")] };
+        let fix = Fix { scripts: PathBuf::new(), pipeline: String::from("002"), steps: Vec::new(), left: Left::default(), collected: vec![String::from("final shot")], left_pending: vec![String::from("retime")] };
         assert_eq!(fix.pending_lines(), ["Still at its endpoint, so collected, not made again: final shot.", "Still at its endpoint from before it went out of date, so made again: retime."]);
         // A request is collected only when it was sent as its step is now.
         let spec = json!({ "prompt": "The shot.", "references": [{ "file": "library/layout.png" }] });
@@ -1936,7 +1991,7 @@ mod tests {
     /// else decides.
     #[test]
     fn a_fix_runs_each_step_after_what_it_is_made_from() {
-        let step = |place: (i64, i64), name: &str, uses: &[&str]| FixOrder { place, chain: String::from("the animatic"), step: name.to_string(), artifact: format!("the diner: {name}"), uses: uses.iter().map(|used| format!("the diner: {used}")).collect() };
+        let step = |place: (i64, i64), name: &str, uses: &[&str]| FixOrder { place, chain: String::from("the animatic"), step: name.to_string(), artifact: format!("the diner: {name}"), uses: uses.iter().map(|used| format!("the diner: {used}")).collect(), builder: false };
         let order = fix_order(vec![step((1, 10), "door half open", &["door open"]), step((1, 11), "door open", &["layout"]), step((1, 12), "the bell", &["door half open"]), step((1, 2), "other", &[])]);
         let names: Vec<&str> = order.iter().map(|(_, step, _, _)| step.as_str()).collect();
         assert_eq!(names, ["other", "door open", "door half open", "the bell"]);
@@ -2130,7 +2185,60 @@ mod tests {
         assert_eq!(canon(), second.output["published"]["file"].as_str().unwrap());
         let log = std::fs::read_to_string(folder.join("pipeline/001/runs.jsonl")).unwrap();
         assert!(log.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).any(|event| event["event"] == "publish" && event["fixes"] == again.output["published"]["file"]), "the rebuild does not fix the build before it: {log}");
+        // A new iteration of the layout, made by hand, outlines the
+        // composite; fixing the chain lists the builder apart and leaves its
+        // outline, since running it again would make what it made before.
+        let current = layout();
+        std::fs::write(folder.join("prompts/resources/layout-edit.png"), b"\x89PNG\r\n\x1a\nedited").unwrap();
+        let filed = String::from_utf8_lossy(&Command::new("python3").arg(Path::new(&scripts).join("request.py")).args(["resource", "prompts/resources/layout-edit.png", "--name", "layout-edit", "--iterates", &current]).current_dir(&folder).output().unwrap().stdout).lines().last().unwrap().trim().to_string();
+        harness(&["publish", "001", "the diner: layout", "--file", &filed, "--from", "the diner: layout", "edited"]);
+        let outlined = || -> Vec<String> {
+            let touches: Value = serde_json::from_str(&harness(&["touches", "001", "--json"])).unwrap();
+            touches["out_of_date"].as_array().unwrap().iter().filter_map(|entry| entry["artifact"].as_str().map(String::from)).collect()
+        };
+        assert!(outlined().contains(&String::from("the diner: composite")));
+        let before = canon();
+        let mut runner = Runner::default();
+        runner.assume_prerequisites(&folder);
+        let env = ScriptEnv { scripts: Some(PathBuf::from(&scripts)), ..ScriptEnv::default() };
+        if let Begun::Answered(answer) = runner.begin(&folder, env, "c1", "t", FIX_CHAIN, &json!({ "pipeline": "001", "stand_in": true })) {
+            panic!("answered at once: {:?}", answer.output);
+        }
+        let start = std::time::Instant::now();
+        let answer = loop {
+            if let Some(answer) = runner.poll().0.pop() {
+                break answer;
+            }
+            assert!(runner.asking().is_none(), "the fix planned a builder");
+            assert!(start.elapsed().as_secs() < 60, "the fix was never answered");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(answer.output["error"], "Made by a builder whose inputs aren't refilled, so not fixed here: the diner: composite.");
+        assert_eq!(canon(), before, "a builder was published as a fix");
+        assert!(outlined().contains(&String::from("the diner: composite")), "the builder's outline was cleared");
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Catches a rebuild by hand published over an asset in use when what
+    /// uses it could not be read: it stays a take, says why, and nothing is
+    /// published, since its scripts are never run.
+    #[test]
+    fn a_rebuild_whose_users_could_not_be_read_is_not_published() {
+        let rebuild = Rebuild {
+            scripts: PathBuf::from("/nowhere"),
+            cwd: PathBuf::from("/nowhere"),
+            vars: Vec::new(),
+            pipeline: String::from("002"),
+            step: FixStep { chain: String::from("the animatic"), step: String::from("animatic"), artifact: String::from("Last order: animatic"), hash: String::new(), collect: None, plan: None },
+            take: String::from("prompts/resources/animatic-p002.mp4"),
+            outlined: false,
+            output: json!({ "exit": 0 }),
+        };
+        let TaskEnd::Answer(answer) = rebuild_end(String::from("c1"), String::new(), Err(String::from("touches failed")), rebuild) else { panic!("it asked, though what uses it was never read") };
+        assert!(!answer.ok);
+        assert_eq!(answer.output["error"], "What uses Last order: animatic could not be read, so its rebuild was kept as a take, not put in use.");
+        assert_eq!(answer.output["take"], "prompts/resources/animatic-p002.mp4");
+        assert!(answer.output.get("published").is_none());
     }
 
     /// Catches Skills' own command-line words reaching the user when the
@@ -2453,8 +2561,8 @@ mod tests {
         let Some(Asking::Plans { plans, fix: Some(fix), .. }) = runner.asking() else { panic!("the fix showed no card") };
         let steps: Vec<&str> = fix.steps.iter().map(|step| step.step.as_str()).collect();
         assert_eq!(steps, ["keyframe", "shot", "poster"], "the card did not hold exactly what is out of date, each after what it is made from");
-        assert_eq!(fix.not_fixed(), ["the diner: mix"], "what no step makes was dropped without a word");
-        assert_eq!(fix.waiting(), ["the diner: card"], "a step made from what no step makes was planned and would be paid for");
+        assert_eq!(fix.left().not_fixed, ["the diner: mix"], "what no step makes was dropped without a word");
+        assert_eq!(fix.left().waiting, ["the diner: card"], "a step made from what no step makes was planned and would be paid for");
         assert_eq!(plans[1]["references"][0][FIXED_BY], "the diner: keyframe", "the shot's reference to the keyframe's fix was not marked");
         assert!(runner.answer(true).is_none());
         let start = std::time::Instant::now();
@@ -2640,6 +2748,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 }
+
 
 
 

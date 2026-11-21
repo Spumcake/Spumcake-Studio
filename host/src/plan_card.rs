@@ -111,17 +111,8 @@ fn lines(asking: &Asking, model_name: &dyn Fn(&str) -> String) -> (Vec<Line>, St
             };
             let mut lines = vec![Line::Title(format!("{count} {noun} · {cost}"))];
             // A fix of the dependency chain names what it leaves out of date.
-            if let Asking::Plans { fix: Some(fix), .. } = asking
-                && !fix.not_fixed().is_empty()
-            {
-                lines.push(Line::Muted(crate::runner::not_fixed_line(fix.not_fixed())));
-            }
-            if let Asking::Plans { fix: Some(fix), .. } = asking
-                && !fix.waiting().is_empty()
-            {
-                lines.push(Line::Muted(crate::runner::waiting_line(fix.waiting())));
-            }
             if let Asking::Plans { fix: Some(fix), .. } = asking {
+                lines.extend(fix.left().lines().into_iter().map(Line::Muted));
                 lines.extend(fix.pending_lines().into_iter().map(Line::Muted));
             }
             // What a listed price leaves out, such as charges per token.
