@@ -81,6 +81,9 @@ enum TakeDone {
 /// The warning's title, as `ig-dependency-warning` shows it.
 const SAVE_ITERATION_TITLE: &str = "Save a new iteration?";
 const SAVE_ITERATION: &str = "Save iteration";
+/// A step's document is never an iteration: its Save asks for a version.
+const SAVE_VERSION_TITLE: &str = "Save a new version?";
+const SAVE_VERSION: &str = "Save version";
 /// A take Use cannot put in use, since no recipe's step makes it.
 const IN_NO_RECIPE: &str = "This take is in no recipe yet, so it cannot be put in use.";
 /// A step that names no artifact to publish a take as.
@@ -1255,7 +1258,9 @@ impl HostWindow {
     /// answers with no file and no error.
     pub(super) fn show_iteration_warning(&mut self, ctx: &egui::Context) {
         let Some(ask) = self.publish_runs.iteration_warning.clone() else { return };
-        let Some(answer) = crate::plan_card::ask(ctx, SAVE_ITERATION_TITLE, &[ask.warning.clone(), ask.made_from.clone()], SAVE_ITERATION) else { return };
+        let document = protocol::canon::kind_of_file(&ask.path) == Some(protocol::canon::DOCUMENT_KIND);
+        let (title, button) = if document { (SAVE_VERSION_TITLE, SAVE_VERSION) } else { (SAVE_ITERATION_TITLE, SAVE_ITERATION) };
+        let Some(answer) = crate::plan_card::ask(ctx, title, &[ask.warning.clone(), ask.made_from.clone()], button) else { return };
         self.publish_runs.iteration_warning = None;
         if !answer {
             self.send(ask.app, HostMessage::IterationSaved { tab: ask.tab, path: ask.path, file: None, error: None });
