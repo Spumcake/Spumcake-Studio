@@ -727,6 +727,10 @@ fn asset_at(assets: Vec<crate::assets::Asset>, path: &str) -> Result<crate::asse
 /// Ignore: the take's artifact kept as it is, with Skills' own `keep`, so
 /// Claude Code reads it as kept too.
 fn ignore_take(place: &Place, path: &str) -> Result<(), String> {
+    // A recipe's written block keeps its step's artifact as a take does.
+    if let Some(artifact) = document_at(place, path)? {
+        return place.script("pipeline.py", &["keep", &place.pipeline, &artifact, "--reason", protocol::IGNORED_REASON]).map(|_| ());
+    }
     let asset = asset_at(assets_of(place)?, path)?;
     let Some(artifact) = asset.artifact.filter(|_| asset.in_use) else { return Ok(()) };
     place.script("pipeline.py", &["keep", &place.pipeline, &artifact, "--reason", protocol::IGNORED_REASON]).map(|_| ())
@@ -1817,6 +1821,18 @@ mod tests {
         let shots = skills("request.py", &["resource", "work/shots.md", "--name", "shots", "--from", &saved]).lines().last().unwrap().trim().to_string();
         skills("pipeline.py", &["publish", "001", "the diner: shot list", "--file", &shots, "--chain", "the story", "--from", "the diner: beat sheet", "the beats"]);
         assert_eq!(iteration_warning(&place, &saved), Ok(None), "a document's Save asked first, though work was made from it");
+        // Saved again, the beat sheet outlines the shot list written from
+        // it, and Ignore on the shot list's file clears the outline.
+        let again = format!("work/{}", Path::new(&saved).file_name().unwrap().to_string_lossy());
+        std::fs::write(folder.join(&again), "# Beats\nThe bell rings twice.\n").unwrap();
+        save_iteration(&place, &saved, &again).unwrap();
+        let outlined = || -> Vec<String> {
+            let touches: Value = serde_json::from_str(&skills("pipeline.py", &["touches", "001", "--json"])).unwrap();
+            touches["out_of_date"].as_array().unwrap().iter().filter_map(|entry| entry["artifact"].as_str().map(String::from)).collect()
+        };
+        assert!(outlined().contains(&String::from("the diner: shot list")), "the shot list was not outlined: {:?}", outlined());
+        ignore_take(&place, &shots).unwrap();
+        assert!(!outlined().contains(&String::from("the diner: shot list")), "Ignore on a block left its outline");
         // A layout whose only dependent is a document still warns its Save.
         skills("pipeline.py", &["step", "001", "the story", "layout", "--order", "3", "--skill", "build-previs", "--artifact", "the diner: layout"]);
         std::fs::write(folder.join("work/layout.png"), b"\x89PNG\r\n\x1a\nlayout").unwrap();
@@ -1862,4 +1878,5 @@ mod tests {
         }
     }
 }
+
 
