@@ -904,8 +904,8 @@ fn iteration_warning(place: &Place, path: &str) -> Result<Option<(String, String
     let reached: Value = serde_json::from_str(&place.script("pipeline.py", &["touches", &place.pipeline, "--artifact", &artifact, "--json"])?).map_err(|error| format!("What uses it could not be read: {error}"))?;
     let reached: Vec<&str> = reached.get("artifacts").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|reached| *reached != artifact).collect();
     let made: Vec<&crate::assets::Asset> = assets.iter().filter(|other| other.in_use && other.artifact.as_deref().is_some_and(|other| reached.contains(&other))).collect();
-    // Written documents made from it are other work too, each in its step's
-    // cell.
+    // A recipe's written blocks made from it are other work too, each in
+    // its step's cell.
     let canon = crate::prompt_page::read_canon(&place.scripts, &place.folder, &place.vars, &place.pipeline)?;
     let steps: Vec<Vec<String>> = place.rows("SELECT chain, ord, name, artifact FROM step")?;
     let documents: Vec<(Option<(String, i64)>, &str)> = reached
@@ -948,9 +948,9 @@ fn iteration_warning(place: &Place, path: &str) -> Result<Option<(String, String
     let made_from = match (made.len(), documents.len()) {
         (1, 0) => format!("1 take in {cells} was made from it."),
         (takes, 0) => format!("{takes} takes in {cells} were made from it."),
-        (0, 1) => format!("1 document in {cells} was made from it."),
-        (0, documents) => format!("{documents} documents in {cells} were made from it."),
-        (takes, documents) => format!("{} and {} in {cells} were made from it.", counted(takes, "take"), counted(documents, "document")),
+        (0, 1) => format!("1 block in {cells} was made from it."),
+        (0, blocks) => format!("{blocks} blocks in {cells} were made from it."),
+        (takes, blocks) => format!("{} and {} in {cells} were made from it.", counted(takes, "take"), counted(blocks, "block")),
     };
     Ok(Some((warning, made_from)))
 }
@@ -1033,7 +1033,7 @@ fn counted(count: usize, noun: &str) -> String {
 }
 
 /// What a quiet Save of a step's document answers when Skills refused it.
-const DOCUMENT_NOT_SAVED: &str = "The document could not be saved.";
+const DOCUMENT_NOT_SAVED: &str = "The block's edit could not be saved.";
 
 /// The step artifact a document is, when `path` is a written document canon
 /// publishes as one: never a reference asset, so never an iteration.
@@ -1810,7 +1810,7 @@ mod tests {
         let notes = skills("request.py", &["resource", "work/notes.md", "--name", "notes", "--from", &layout]).lines().last().unwrap().trim().to_string();
         skills("pipeline.py", &["publish", "001", "the diner: notes", "--file", &notes, "--chain", "the story", "--from", "the diner: layout", "the layout"]);
         let (_, made_from) = iteration_warning(&place, &layout).unwrap().expect("a Save on a layout a document was written from gave no warning");
-        assert!(made_from.starts_with("1 document in "), "{made_from}");
+        assert!(made_from.starts_with("1 block in "), "{made_from}");
         let _ = std::fs::remove_dir_all(&folder);
     }
 
