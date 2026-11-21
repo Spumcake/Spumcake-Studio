@@ -12,6 +12,33 @@ use std::collections::BTreeMap;
 /// Every chain, in order: one `json_object` per row, `{name, order, title}`.
 pub const CHAINS: &str = "SELECT json_object('name', name, 'order', ord, 'title', coalesce(title, '')) FROM chain ORDER BY ord, name";
 
+/// The project's film elements, by name: one `json_object` per row, `{name}`.
+pub const FILMS: &str = "SELECT json_object('name', name) FROM element WHERE kind = 'film' ORDER BY name";
+
+/// The film a new step's artifact is named for, "<film>: <step>", as an
+/// imported sound's is: the first film element in a `canon_rows` answer to
+/// [`FILMS`], or none.
+pub fn film_of(rows: &[Value]) -> Option<String> {
+    rows.iter().find_map(|row| row.get("name").and_then(Value::as_str)).filter(|name| !name.is_empty()).map(str::to_string)
+}
+
+/// Each published artifact with its current file: one `json_object` per
+/// row, `{artifact, file}`.
+pub const ARTIFACT_FILES: &str = "SELECT json_object('artifact', id, 'file', file) FROM artifact WHERE coalesce(file, '') != '' ORDER BY id";
+
+/// The artifact whose current file each file is, from a `canon_rows`
+/// answer to [`ARTIFACT_FILES`], so a reference to that file can name the
+/// artifact, as a step names canon.
+pub fn artifacts_by_file(rows: &[Value]) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    for row in rows {
+        if let (Some(artifact), Some(file)) = (row.get("artifact").and_then(Value::as_str), row.get("file").and_then(Value::as_str)) {
+            found.entry(file.to_string()).or_insert_with(|| artifact.to_string());
+        }
+    }
+    found
+}
+
 /// A chain of a project's living pipeline.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chain {
@@ -86,30 +113,92 @@ pub fn steps_of(rows: &[Value]) -> Vec<Step> {
 }
 
 /// The cells of a chain: its steps grouped by their order, each group one
-/// cell whose steps are its assets, the first step in name order its place.
+/// cell whose steps are its assets. The cell's place, first, is its own step;
+/// an alternative step Generate again added, "<step> (N)", comes after it.
 pub fn cells_of(steps: &[Step]) -> Vec<Vec<Step>> {
     let mut by_order: BTreeMap<u32, Vec<Step>> = BTreeMap::new();
     for step in steps {
         by_order.entry(step.order).or_default().push(step.clone());
     }
-    by_order.into_values().collect()
+    by_order
+        .into_values()
+        .map(|mut cell| {
+            cell.sort_by_key(|step| (alternative(&step.name), step.name.clone()));
+            cell
+        })
+        .collect()
 }
 
-/// The cell kind a step shows as: a script step is a script; otherwise the
-/// kind of its artifact's file, an image, a video, a sound, or a written
-/// document; text when it has none yet.
-pub fn kind_of(step: &Step) -> &'static str {
-    if step.endpoint == "script" {
-        return SCRIPT_KIND;
+/// An alternative step's number, "<step> (N)", as Skills names one; none for
+/// a step of its own.
+pub fn alternative(step: &str) -> Option<u32> {
+    let (_, rest) = step.rsplit_once(" (")?;
+    rest.strip_suffix(')')?.parse().ok()
+}
+
+/// Whether a step runs as a script, such as `build-animatic`'s, rather
+/// than as a request to a model.
+pub fn runs_as_script(step: &Step) -> bool {
+    step.endpoint == "script"
+}
+
+/// The cell kind a step shows as: what it makes, an image, a video, a
+/// sound, or a written document, whatever runs it. It is read from its
+/// artifact's file; before it has one, from what its skill makes,
+/// `skill_makes`, as [`skill_makes`] reads it; and failing both, a script
+/// step is a script and any other step a document.
+pub fn kind_of(step: &Step, skill_makes: Option<&str>) -> &'static str {
+    if let Some(kind) = kind_of_file(&step.file) {
+        return kind;
     }
-    let extension = step.file.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase()).unwrap_or_default();
+    match skill_makes {
+        Some("image") => crate::IMAGE_KIND,
+        Some("video") => crate::VIDEO_KIND,
+        Some("sound") => crate::SOUND_KIND,
+        Some("document" | "text") => DOCUMENT_KIND,
+        _ if runs_as_script(step) => SCRIPT_KIND,
+        // Skills' own request kinds say what they make: "openrouter-image",
+        // "openai-image-edit", "openai-text", and the like.
+        _ if step.endpoint.ends_with("-image") || step.endpoint.ends_with("-image-edit") => crate::IMAGE_KIND,
+        _ => DOCUMENT_KIND,
+    }
+}
+
+/// The kind of what a file holds, by its extension, or none.
+pub fn kind_of_file(file: &str) -> Option<&'static str> {
+    let extension = file.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase())?;
     match extension.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" => crate::IMAGE_KIND,
-        "mp4" | "mov" | "webm" => crate::VIDEO_KIND,
-        "wav" | "mp3" | "flac" | "ogg" | "m4a" => crate::SOUND_KIND,
-        "md" | "txt" | "json" | "html" => DOCUMENT_KIND,
-        _ => crate::TEXT_KIND,
+        "png" | "jpg" | "jpeg" | "webp" => Some(crate::IMAGE_KIND),
+        "mp4" | "mov" | "webm" => Some(crate::VIDEO_KIND),
+        "wav" | "mp3" | "flac" | "ogg" | "m4a" => Some(crate::SOUND_KIND),
+        "md" | "txt" | "json" | "html" => Some(DOCUMENT_KIND),
+        _ => None,
     }
+}
+
+/// What a model makes, from a skill's `models.json`, a list of model
+/// entries, as Skills reads a step's kind: the entry for `model`, or with
+/// none named, the skill's entries when they agree. An entry says with its
+/// own `"makes"`, "image", "video", "sound", or "text"; an entry from
+/// before that field counts as "image" when it counts tokens per image made.
+/// None when nothing says.
+pub fn skill_makes<'a>(models: &'a Value, model: Option<&str>) -> Option<&'a str> {
+    let listed = models.as_array()?;
+    let makes = |entry: &'a Value| entry.get("makes").and_then(Value::as_str).or_else(|| entry.pointer("/tokens/per_image_out").map(|_| "image"));
+    match model {
+        Some(model) => listed.iter().find(|entry| entry.get("model").and_then(Value::as_str) == Some(model)).and_then(makes),
+        None => {
+            let mut found = listed.iter().filter_map(makes);
+            let first = found.next()?;
+            found.all(|other| other == first).then_some(first)
+        }
+    }
+}
+
+/// What a script step makes, from the files its endpoint says it outputs:
+/// the first one's kind, as Skills reads it, or none.
+pub fn script_makes(outputs: &[&str]) -> Option<&'static str> {
+    outputs.iter().find_map(|file| kind_of_file(file))
 }
 
 /// A chain step run by a script, such as `build-animatic`'s.
@@ -158,14 +247,42 @@ mod tests {
         assert_eq!(chains, [Chain { name: "Otis".into(), order: 3, title: String::new() }]);
         let rows = [
             json!({ "chain": "Otis", "order": 1, "name": "model sheet", "skill": "generate-model-sheet", "artifact": "Otis: model sheet", "endpoint": "openai-image-edit", "file": "library/otis.png" }),
-            json!({ "chain": "Otis", "order": 1, "name": "model sheet, 2", "skill": "generate-model-sheet", "artifact": "Otis: model sheet, 2", "endpoint": "openai-image-edit", "file": "" }),
+            json!({ "chain": "Otis", "order": 1, "name": "model sheet (2)", "skill": "generate-model-sheet", "artifact": "Otis: model sheet (2)", "endpoint": "openai-image-edit", "file": "" }),
             json!({ "chain": "Otis", "order": 2, "name": "the line, voice take", "skill": "generate-voice", "artifact": "Otis: the line, voice take", "endpoint": "fal", "file": "library/line.wav" }),
             json!({ "chain": "Otis", "order": 3, "name": "turnaround", "skill": "build-previs", "artifact": "Otis: turnaround", "endpoint": "script", "file": "prompts/resources/turnaround.png" }),
         ];
+        let mut rows = rows.to_vec();
+        rows.swap(0, 1);
         let cells = cells_of(&steps_of(&rows));
         assert_eq!(cells.len(), 3);
-        assert_eq!(cells[0].iter().map(|step| step.name.as_str()).collect::<Vec<_>>(), ["model sheet", "model sheet, 2"]);
-        assert_eq!([kind_of(&cells[0][0]), kind_of(&cells[1][0]), kind_of(&cells[2][0])], [crate::IMAGE_KIND, crate::SOUND_KIND, SCRIPT_KIND]);
+        // The cell's own step first, wherever the rows put it.
+        assert_eq!(cells[0].iter().map(|step| step.name.as_str()).collect::<Vec<_>>(), ["model sheet", "model sheet (2)"]);
+        assert_eq!((alternative("model sheet (2)"), alternative("keyframe, the bell"), alternative("model sheet")), (Some(2), None, None));
+        // What a step makes, whatever runs it: a script step's image is an
+        // image; before a step has a file, its skill says, and failing that a
+        // script is a script and anything else a document, never "LLM".
+        assert_eq!([kind_of(&cells[0][0], None), kind_of(&cells[1][0], None), kind_of(&cells[2][0], None)], [crate::IMAGE_KIND, crate::SOUND_KIND, crate::IMAGE_KIND]);
+        assert!(runs_as_script(&cells[2][0]) && !runs_as_script(&cells[0][0]));
+        let unmade = Step { file: String::new(), ..cells[2][0].clone() };
+        assert_eq!(kind_of(&unmade, None), SCRIPT_KIND);
+        assert_eq!(kind_of(&unmade, Some("image")), crate::IMAGE_KIND);
+        // Its request kind says an image; with none, nothing says.
+        let unmade = Step { file: String::new(), ..cells[0][1].clone() };
+        assert_eq!(kind_of(&unmade, None), crate::IMAGE_KIND);
+        let unmade = Step { file: String::new(), endpoint: String::new(), ..cells[0][1].clone() };
+        assert_eq!((kind_of(&unmade, None), kind_of(&unmade, Some("sound"))), (DOCUMENT_KIND, crate::SOUND_KIND));
+        // A model's entry says what it makes; one from before "makes" that
+        // counts tokens per image made is an image.
+        let priced = json!([{ "service": "openrouter", "model": "m", "tokens": { "per_image_out": { "1536x864 high": 1078 } } }]);
+        let mixed = json!([{ "service": "fal", "model": "seed-audio", "makes": "sound" }, { "service": "fal", "model": "kling", "makes": "video" }]);
+        assert_eq!((skill_makes(&priced, Some("m")), skill_makes(&priced, None), skill_makes(&json!([{ "service": "fal", "model": "v" }]), None)), (Some("image"), Some("image"), None));
+        assert_eq!((skill_makes(&mixed, Some("kling")), skill_makes(&mixed, Some("other")), skill_makes(&mixed, None)), (Some("video"), None, None));
+        assert_eq!(kind_of(&unmade, Some("text")), DOCUMENT_KIND);
+        let requested = Step { endpoint: "openrouter-image".into(), ..unmade.clone() };
+        assert_eq!((kind_of(&requested, None), kind_of(&Step { endpoint: "openai-text".into(), ..unmade.clone() }, None)), (crate::IMAGE_KIND, DOCUMENT_KIND));
+        let files = artifacts_by_file(&[json!({ "artifact": "Otis: model sheet", "file": "library/otis.png" }), json!({ "artifact": "Otis: model sheet (2)", "file": "library/otis.png" })]);
+        assert_eq!(files.get("library/otis.png").map(String::as_str), Some("Otis: model sheet"));
+        assert_eq!((script_makes(&[".build/animatic.mp4"]), script_makes(&["plan.json", "floor.png"]), script_makes(&[])), (Some(crate::VIDEO_KIND), Some(DOCUMENT_KIND), None));
         assert!(chain_steps("Otis's").contains("'Otis''s'"));
         assert_eq!(living_pipeline(["001", "002", "notes", ""]), Some("002".to_string()));
         assert_eq!(chain_path("002", "the animatic"), "pipeline/002/canon.sql#the animatic");

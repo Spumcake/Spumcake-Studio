@@ -108,10 +108,20 @@ impl HostWindow {
             cell.input = input;
         }
         let at = self.cell_item(app, &tab, id);
-        let spec = self
-            .prompt_page
-            .spec(&folder, &scripts, &env.vars, &self.settings, &cell, &at)
-            .and_then(|spec| crate::prompt_page::write_spec(&folder, id, &spec));
+        let spec = self.prompt_page.spec(&folder, &scripts, &env.vars, &self.settings, &cell, &at);
+        // A script step's cell runs its script, its own step made again with
+        // `rerun --step`, never sent as a request.
+        if let (Ok(made), Some(step), Some(pipeline)) = (&spec, cell.step.as_ref(), crate::prompt_page::living_pipeline(&folder))
+            && made.pointer("/endpoint/kind").and_then(serde_json::Value::as_str) == Some("script")
+        {
+            self.board.failed.remove(id);
+            if let Begun::Answered(result) = self.runner.ask_rerun_step(&folder, env, &cell_call(id), &pipeline, step) {
+                let reason = result.output.get("error").and_then(serde_json::Value::as_str).unwrap_or("It could not run.").to_string();
+                self.board.failed.insert(id.to_string(), reason);
+            }
+            return true;
+        }
+        let spec = spec.and_then(|spec| crate::prompt_page::write_spec(&folder, id, &spec));
         let file = match spec {
             Ok(file) => file,
             Err(reason) => {

@@ -752,7 +752,7 @@ impl Session {
             Some(new_step) => (Some(new_step.order), Some("build-animatic".to_string()), Some(artifact), Some(ANIMATIC_ENDPOINT.to_string())),
             None => (None, None, None, None),
         };
-        let edit = AppMessage::EditStep { id: id.clone(), tab: tab.clone(), step, script: Some(script), refs: Some(refs), order, skill, artifact, endpoint };
+        let edit = AppMessage::EditStep { id: id.clone(), tab: tab.clone(), step, script: Some(script), refs: Some(refs), template: None, order, skill, artifact, endpoint, runs_as: None };
         // A new film's element and its animatic's chain are recorded first,
         // when the project has neither, each once the host answers the one
         // before; the step last.

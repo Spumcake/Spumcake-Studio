@@ -31,6 +31,9 @@ pub(crate) enum CardAction {
     EditImage(String),
     /// A rendered Markdown cell was double-clicked: show its source.
     ShowSource(String),
+    /// An asset in a step's gallery was clicked, at this place: its menu,
+    /// for the cell, the file shown, and whether it is outlined.
+    Asset(String, String, Rect, bool),
 }
 
 pub(crate) enum Piece {
@@ -193,8 +196,9 @@ fn stream_into(route: crate::endpoints::Route, prompt: String, tx: Sender<Piece>
 }
 
 /// The word a cell's kind is drawn as. A text cell is "LLM", as the owner
-/// named it on 2026-10-27; anything else is the kind as stored, including a
-/// kind this build does not run.
+/// named it on 2026-10-27; a chain's document and script cells are
+/// "Document" and "Script", as approved on 2026-11-19; anything else is the
+/// kind as stored, including a kind this build does not run.
 pub(crate) fn kind_label(kind: &str) -> &str {
     match kind {
         protocol::TEXT_KIND => "LLM",
@@ -202,6 +206,8 @@ pub(crate) fn kind_label(kind: &str) -> &str {
         protocol::MARKDOWN_KIND => "Markdown",
         protocol::VIDEO_KIND => "Video",
         protocol::SOUND_KIND => "Audio",
+        protocol::canon::DOCUMENT_KIND => "Document",
+        protocol::canon::SCRIPT_KIND => "Script",
         other => other,
     }
 }
@@ -767,6 +773,132 @@ pub(crate) fn paint_card(
     card
 }
 
+/// A reference's row under a step's prompt, as rc-chain draws it.
+const REFERENCE_H: f32 = 48.0;
+const REFERENCE_THUMB: f32 = 40.0;
+/// A gallery tile's height, and its caption's under it.
+const ASSET_H: f32 = 110.0;
+const CAPTION_H: f32 = 24.0;
+const ASSET_GAP: f32 = 14.0;
+/// The red of what is out of date, as the project panel's.
+pub(crate) const OUT_OF_DATE: Color32 = Color32::from_rgb(220, 38, 38);
+/// An asset not in use, drawn dimmer under this veil.
+const NOT_IN_USE: Color32 = Color32::from_rgba_premultiplied(140, 140, 140, 140);
+
+/// What a step's cell shows under its prompt, on a card `card_width`
+/// wide: its references and its gallery. Zero when it has neither.
+pub(crate) fn extras_height(filled: &crate::chain_cells::Filled, card_width: f32) -> f32 {
+    let width = (card_width - 2.0 * PAD).max(60.0);
+    let references = filled.references.len() as f32 * REFERENCE_H;
+    let rows = gallery_rows(&filled.tiles, width).len() as f32;
+    let gallery = rows * (ASSET_H + CAPTION_H) + (rows - 1.0).max(0.0) * ASSET_GAP;
+    if references + gallery == 0.0 { 0.0 } else { OUTPUT_PAD + references + gallery + OUTPUT_PAD }
+}
+
+/// Each tile's width, laid into rows that fit `width`: its thumbnail's width
+/// at the tile's height, at most twice as wide as tall, or square, from the
+/// sizes the read found, so nothing is decoded to lay it out.
+fn gallery_rows(tiles: &[crate::chain_cells::Tile], width: f32) -> Vec<Vec<(usize, f32)>> {
+    let mut rows: Vec<Vec<(usize, f32)>> = Vec::new();
+    let mut used = 0.0;
+    for (index, tile) in tiles.iter().enumerate() {
+        let wide = tile.size.map_or(ASSET_H, |size| fit(size, 2.0 * ASSET_H, ASSET_H).x);
+        if rows.is_empty() || used + ASSET_GAP + wide > width {
+            rows.push(Vec::new());
+            used = 0.0;
+        } else {
+            used += ASSET_GAP;
+        }
+        used += wide;
+        if let Some(row) = rows.last_mut() {
+            row.push((index, wide));
+        }
+    }
+    rows
+}
+
+/// A step's references and gallery, at the foot of its `card`, below a
+/// hairline: each reference by its role and what it is, and each asset at
+/// its latest iteration, the seal on each in use, those not in use dimmer,
+/// out of date in red, and "Take N · N iterations" under it, as rc-chain and
+/// rc-outlined draw them.
+pub(crate) fn paint_extras(ui: &egui::Ui, card: Rect, filled: &crate::chain_cells::Filled, thumbnails: &HashMap<String, egui::TextureHandle>, actions: &mut Vec<CardAction>) {
+    let width = (card.width() - 2.0 * PAD).max(60.0);
+    let height = extras_height(filled, card.width());
+    if height == 0.0 {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(card);
+    let top = card.bottom() - height;
+    painter.hline(card.left() + PAD..=card.right() - PAD, top, egui::Stroke::new(1.0, HAIRLINE));
+    let mut y = top + OUTPUT_PAD;
+    for shown in &filled.references {
+        let thumb = Rect::from_min_size(pos2(card.left() + PAD, y + (REFERENCE_H - REFERENCE_THUMB) / 2.0), vec2(REFERENCE_THUMB, REFERENCE_THUMB));
+        match thumbnails.get(&shown.path) {
+            Some(texture) => paint_rounded(&painter, thumb, texture, 5.0),
+            None => {
+                painter.rect_filled(thumb, 5.0, TILE_FILL);
+            }
+        }
+        let mid = thumb.center().y;
+        let mut x = thumb.right() + 10.0;
+        if let Some(role) = shown.role.as_deref().filter(|role| !role.is_empty()) {
+            x = painter.text(pos2(x, mid), Align2::LEFT_CENTER, role, ts::small(), TEXT).right() + 6.0;
+            x = painter.text(pos2(x, mid), Align2::LEFT_CENTER, "·", ts::small(), MUTED).right() + 6.0;
+        }
+        painter.text(pos2(x, mid), Align2::LEFT_CENTER, &shown.name, ts::small(), MUTED);
+        y += REFERENCE_H;
+    }
+    for row in gallery_rows(&filled.tiles, width) {
+        let mut x = card.left() + PAD;
+        for (index, wide) in row {
+            let tile = &filled.tiles[index];
+            let rect = Rect::from_min_size(pos2(x, y), vec2(wide, ASSET_H));
+            x = rect.right() + ASSET_GAP;
+            match thumbnails.get(&tile.path) {
+                Some(texture) => paint_rounded(&painter, rect, texture, 6.0),
+                None => {
+                    painter.rect_filled(rect, 6.0, TILE_FILL);
+                    let icon = match crate::prompt_page::media_type(&tile.path) {
+                        media if media.starts_with("video/") => "media-video",
+                        media if media.starts_with("audio/") => "sound-high",
+                        media if media.starts_with("image/") => "media-image",
+                        _ => "page",
+                    };
+                    toolbar::paint_icon(&painter, rect.center(), icon, 24.0, MUTED);
+                }
+            }
+            if !tile.in_use {
+                painter.rect_filled(rect, 6.0, NOT_IN_USE);
+            }
+            // A click on an asset opens its menu, Edit and Ignore, as
+            // rc-asset-menu shows it.
+            let clicked = ui
+                .interact(rect, egui::Id::new(("cell-asset", &filled.cell.id, index)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if clicked.clicked() || clicked.secondary_clicked() {
+                actions.push(CardAction::Asset(filled.cell.id.clone(), tile.path.clone(), rect, tile.in_use && tile.outlined));
+            }
+            if tile.in_use && tile.outlined {
+                painter.rect_stroke(rect, 6.0, egui::Stroke::new(2.0, OUT_OF_DATE), egui::StrokeKind::Inside);
+            }
+            // The seal, the canon mark, on each asset in use.
+            if tile.in_use {
+                let seal = pos2(rect.left() + 15.0, rect.top() + 15.0);
+                widgets::disc(&painter, seal, 11.0, TEXT);
+                toolbar::paint_icon(&painter, seal, "check", 13.0, Color32::WHITE);
+            }
+            let iterations = if tile.iterations == 1 { String::from("1 iteration") } else { format!("{} iterations", tile.iterations) };
+            let mut caption = format!("Take {} · {iterations}", tile.number);
+            if tile.unverified {
+                caption.push_str(" · Unverified");
+            }
+            painter.text(pos2(rect.left(), rect.bottom() + 6.0), Align2::LEFT_TOP, caption, ts::small(), MUTED);
+        }
+        y += ASSET_H + CAPTION_H + ASSET_GAP;
+    }
+}
+
 /// An image in `rect`, its corners rounded by `radius`.
 fn paint_rounded(painter: &egui::Painter, rect: Rect, texture: &egui::TextureHandle, radius: f32) {
     painter.add(
@@ -945,5 +1077,6 @@ mod tests {
         assert_eq!(kind_label("plot"), "plot");
         assert_eq!(kind_label("text"), "LLM");
         assert_eq!(kind_label("video"), "Video");
+        assert_eq!((kind_label(protocol::canon::DOCUMENT_KIND), kind_label(protocol::canon::SCRIPT_KIND)), ("Document", "Script"));
     }
 }
