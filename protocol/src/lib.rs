@@ -327,10 +327,10 @@ pub enum AppMessage {
     },
     /// Asks the host's runner to record or edit a chain step with
     /// `pipeline.py step`, giving only what is set: `script`, `refs` (a JSON
-    /// list, as the step holds it), and, for a new step, its `order` in the
-    /// chain, the `skill` it follows, and the `artifact` it makes. The user
-    /// approves the command on the runner's card first. The answer is
-    /// `step_edited`.
+    /// list, as the step holds it), `template` (its prompt, as a template
+    /// naming canon), and, for a new step, its `order` in the chain, the
+    /// `skill` it follows, and the `artifact` it makes. The user approves the
+    /// command on the runner's card first. The answer is `step_edited`.
     EditStep {
         id: String,
         tab: String,
@@ -339,6 +339,8 @@ pub enum AppMessage {
         script: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refs: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        template: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         order: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -349,6 +351,11 @@ pub enum AppMessage {
         /// such as `{"kind": "script", "outputs": [".build/animatic.mp4"]}`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         endpoint: Option<String>,
+        /// In place of `endpoint`, where a cell ran: a cell brought into a
+        /// chain names Studio's endpoint, which the host records as the
+        /// request Skills makes there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runs_as: Option<RunsAs>,
     },
     /// Asks the host to record a canon element, `pipeline.py element
     /// <name> --kind <kind>`, such as the film a new project's animatic
@@ -2112,10 +2119,12 @@ mod tests {
             step: animatic.clone(),
             script: Some("python3 assemble.py prompts/resources/2026-11-17_10-00-animatic-assembly.json".into()),
             refs: Some(r#"[{"artifact":"shot 1: keyframe","role":"frame, 0.0 to 3.0 s"}]"#.into()),
+            template: None,
             order: None,
             skill: None,
             artifact: None,
             endpoint: None,
+            runs_as: None,
         });
         round_trip_app(AppMessage::EditStep {
             id: "e2".into(),
@@ -2123,10 +2132,12 @@ mod tests {
             step: StepRef { chain: "the animatic".into(), step: "animatic".into() },
             script: Some("python3 assemble.py a.json".into()),
             refs: Some("[]".into()),
+            template: Some("The keeper at the counter, wiping a glass.".into()),
             order: Some(1),
             skill: Some("build-animatic".into()),
             artifact: Some("The Last Signal: animatic".into()),
             endpoint: Some(r#"{"kind": "script", "outputs": [".build/animatic.mp4"]}"#.into()),
+            runs_as: Some(RunsAs { endpoint: "openrouter".into(), model: Some("openai/gpt-image-2.5-sunburst".into()), settings: None, kind: IMAGE_KIND.into() }),
         });
         round_trip_app(AppMessage::EditElement { id: "c1".into(), tab: "1".into(), name: "The Last Signal".into(), kind: "film".into() });
         round_trip_app(AppMessage::EditChain { id: "c2".into(), tab: "1".into(), chain: "the animatic".into(), order: 7 });
@@ -2178,7 +2189,7 @@ mod tests {
         assert_eq!(parse_app_message(r#"{"type":"read_canon","id":"r1"}"#).unwrap(), AppMessage::ReadCanon { id: "r1".into(), query: String::new() });
         assert_eq!(
             parse_app_message(r#"{"type":"edit_step","id":"e1","tab":"1","step":{"chain":"Last order","step":"the animatic"}}"#).unwrap(),
-            AppMessage::EditStep { id: "e1".into(), tab: "1".into(), step: animatic, script: None, refs: None, order: None, skill: None, artifact: None, endpoint: None }
+            AppMessage::EditStep { id: "e1".into(), tab: "1".into(), step: animatic, script: None, refs: None, template: None, order: None, skill: None, artifact: None, endpoint: None, runs_as: None }
         );
         let off: MenuEntry = serde_json::from_str(r#"{"label":"The animatic's frame at the playhead","enabled":false,"tip":"Add the shot's animatic as a Motion reference first."}"#).unwrap();
         assert_eq!(off.tip.as_deref(), Some("Add the shot's animatic as a Motion reference first."));

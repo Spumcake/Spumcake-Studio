@@ -167,6 +167,8 @@ struct HostWindow {
     runner: crate::runner::Runner,
     /// The Prompt page's runner duties.
     prompt_page: crate::prompt_page::PromptPage,
+    /// A chain's step cells, read off the window's thread, as a recipe draws them.
+    chain_cells: crate::chain_cells::ChainCells,
     /// What workspaces asked to publish, and the cards for it.
     publishing: publishing::Publishing,
     /// The Prompt page's reference previews, asked of the workspaces.
@@ -198,6 +200,9 @@ struct HostWindow {
     dragging: Option<protocol::Cell>,
     /// A recipe cell's "…" menu, open under that rect.
     cell_menu: Option<(String, Rect)>,
+    /// An asset's menu in a step's gallery: the cell, the file shown, the
+    /// tile, and whether it is outlined, so Ignore applies.
+    asset_menu: Option<(String, String, Rect, bool)>,
     /// The recipe has the keyboard: its keys act on the active cell.
     recipe_focus: bool,
     /// The active cell is selected and shows its border: a click on it,
@@ -317,6 +322,7 @@ impl HostWindow {
             keys: crate::keys::Keys::default(),
             runner: crate::runner::Runner::with_stand_in(std::env::var_os(crate::runner::STAND_IN_VARIABLE).is_some_and(|value| value == "1")),
             prompt_page: crate::prompt_page::PromptPage::default(),
+            chain_cells: crate::chain_cells::ChainCells::default(),
             publishing: publishing::Publishing::default(),
             previews: previews::Previews::default(),
             project_panel: crate::project_panel::ProjectPanel::default(),
@@ -332,6 +338,7 @@ impl HostWindow {
             cell_skills: std::collections::HashMap::new(),
             dragging: None,
             cell_menu: None,
+            asset_menu: None,
             recipe_focus: false,
             cell_selected: false,
             shown_active: None,
@@ -1252,6 +1259,7 @@ impl HostWindow {
     fn note_cell_actions(&mut self, actions: Vec<crate::cells::CardAction>) {
         for action in actions {
             match action {
+                crate::cells::CardAction::Asset(cell, path, at, outlined) => self.asset_menu = Some((cell, path, at, outlined)),
                 // Only a conversation cell is dragged, into a recipe; a
                 // recipe's own cells move from their menu.
                 crate::cells::CardAction::Drag(cell) => {
@@ -1352,6 +1360,18 @@ impl HostWindow {
         let Some((app, tab)) = self.cell_home(id) else {
             return;
         };
+        // A step's cell is its step: the edit goes into canon.sql, with the
+        // references the card showed, so editing the words keeps them.
+        if let Some(declared) = self.panel_cell(app, &tab, id).filter(|cell| cell.step.is_some()) {
+            let mut kept: Vec<protocol::CellPart> = input.iter().filter(|part| matches!(part, protocol::CellPart::Text { .. })).cloned().collect();
+            match self.chain_cells.filled(&declared) {
+                Some(found) => kept.extend(found.cell.input.into_iter().filter(|part| !matches!(part, protocol::CellPart::Text { .. }))),
+                None => kept = input.clone(),
+            }
+            if self.edit_prompt_step(id, &kept, None) {
+                return;
+            }
+        }
         self.send(
             app,
             HostMessage::EditCell {
@@ -1380,7 +1400,50 @@ impl HostWindow {
         let Some((app, tab)) = self.cell_home(id) else {
             return;
         };
-        self.start_recipe_run(app, &tab, id);
+        self.ask_recipe_run(app, &tab, id);
+    }
+
+    /// A workspace cell's Run, from its card or its keys. A step's cell, or
+    /// a Prompt page's, runs through the runner at once. A draft of a
+    /// workspace that declares its own Run, `run` on its toolbar, is that
+    /// workspace's to run, as its toolbar's Run is, so in a project it can
+    /// become a step of its recipe's chain first; the typed prompt goes
+    /// first, so the run takes it. Any other workspace's draft runs here.
+    fn ask_recipe_run(&mut self, app: usize, tab: &str, id: &str) {
+        if self.run_prompt_cell(id) {
+            return;
+        }
+        let declares_run = self
+            .apps
+            .get(app)
+            .and_then(|started| started.running.declared.toolbar.as_ref())
+            .is_some_and(|toolbar| toolbar.items.iter().any(|item| matches!(item, protocol::ToolItem::Button { action: Some(action), .. } if action.id == "run")));
+        if !declares_run {
+            self.start_recipe_run(app, tab, id);
+            return;
+        }
+        let declared = self.apps.get(app).and_then(|started| started.running.declared.cells.get(tab).and_then(|(cells, _)| cells.iter().find(|cell| cell.id == id).cloned()));
+        if let Some(cell) = declared {
+            let prompt = self.board.drafts.get(id).cloned().unwrap_or_else(|| cell.prompt());
+            if prompt != cell.prompt() {
+                // The typed words replace the prompt's; its references stay.
+                let mut input = vec![protocol::CellPart::Text { text: prompt }];
+                input.extend(cell.input.iter().filter(|part| !matches!(part, protocol::CellPart::Text { .. })).cloned());
+                self.send(
+                    app,
+                    HostMessage::EditCell {
+                        tab: tab.to_string(),
+                        cell: id.to_string(),
+                        input,
+                        settings: None,
+                        endpoint: None,
+                        model: None,
+                    },
+                );
+            }
+        }
+        self.send(app, HostMessage::SelectCell { tab: tab.to_string(), cell: id.to_string() });
+        self.send(app, HostMessage::Command { id: String::from("run"), tab: Some(tab.to_string()), arg: None, node: None, viewport: [0.0, 0.0] });
     }
 
     /// A rendered Markdown cell shows its source, and its prompt takes the
@@ -1950,6 +2013,24 @@ impl HostWindow {
             .get(app)
             .and_then(|started| started.running.declared.cells.get(tab).cloned())
             .unwrap_or_default();
+        // A chain's step cells, filled from their steps with their
+        // references and galleries, read off the window's thread.
+        if listed.iter().any(|cell| cell.step.is_some())
+            && let Some((folder, env)) = self.project_scripts()
+            && let Some(scripts) = env.scripts.clone()
+        {
+            if self.chain_cells.update(&folder, &scripts, &env.vars, (app, tab)) || self.chain_cells.reading() {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
+        let thumbnails = self.chain_cells.textures(ui.ctx()).clone();
+        let mut filled: HashMap<String, crate::chain_cells::Filled> = HashMap::new();
+        for cell in &mut listed {
+            if let Some(found) = self.chain_cells.filled(cell) {
+                *cell = found.cell.clone();
+                filled.insert(cell.id.clone(), found);
+            }
+        }
         // A model chosen from a chevron shows before the run records it.
         for cell in &mut listed {
             if let Some((endpoint, model, effort)) = self.board.chosen.get(&cell.id) {
@@ -2027,13 +2108,15 @@ impl HostWindow {
                     let live = self.board.running(&cell.id).map(|run| run.text.clone());
                     let card_width = inner - RECIPE_MARGIN - RECIPE_RIGHT;
                     let rendered = crate::cells::rendered(cell) && !focused;
-                    let height = if rendered {
-                        crate::cells::rendered_height(ui, cell, card_width)
-                    } else {
-                        crate::cells::card_height(ui, cell, &draft, live.as_deref(), live.is_some(), card_width, false)
-                    };
+                    let extras = filled.get(&cell.id).map_or(0.0, |found| crate::cells::extras_height(found, card_width));
+                    let height = extras
+                        + if rendered {
+                            crate::cells::rendered_height(ui, cell, card_width)
+                        } else {
+                            crate::cells::card_height(ui, cell, &draft, live.as_deref(), live.is_some(), card_width, false)
+                        };
                     let (row, _) = ui.allocate_exact_size(egui::vec2(inner, height), egui::Sense::hover());
-                    if press.is_some_and(|pos| row.contains(pos) && ui.clip_rect().contains(pos)) {
+                    if press.is_some_and(|pos| row.contains(pos)) {
                         pressed_cell = true;
                     }
                     let card_row = Rect::from_min_size(
@@ -2045,6 +2128,14 @@ impl HostWindow {
                     } else {
                         crate::cells::paint_card(ui, card_row, cell, &mut draft, live.as_deref(), live.is_some(), None, &mut actions)
                     };
+                    if let Some(found) = filled.get(&cell.id) {
+                        crate::cells::paint_extras(ui, card, found, &thumbnails, &mut actions);
+                        // A cell with an asset in use out of date is outlined
+                        // in red, so a long recipe shows where to look.
+                        if found.outlined() {
+                            ui.painter().rect_stroke(card, 12.0, egui::Stroke::new(2.0, crate::cells::OUT_OF_DATE), egui::StrokeKind::Inside);
+                        }
+                    }
                     self.board.drafts.insert(cell.id.clone(), draft);
                     self.board.cards.push((cell.id.clone(), card));
                     let painter = ui.painter();
@@ -2073,9 +2164,11 @@ impl HostWindow {
                             );
                         }
                     }
-                    // A click anywhere on a cell makes it active.
+                    // A click anywhere on a cell makes it active: on the part
+                    // of it shown, never on a cell scrolled out under the
+                    // toolbar, whose Run would then act on that hidden cell.
                     if ui.input(|input| input.pointer.primary_clicked())
-                        && ui.input(|input| input.pointer.interact_pos()).is_some_and(|pos| row.contains(pos))
+                        && ui.input(|input| input.pointer.interact_pos()).is_some_and(|pos| row.contains(pos) && ui.clip_rect().contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id()))
                         && Some(index) != active
                     {
                         actions.push(crate::cells::CardAction::Select(cell.id.clone()));
@@ -2095,6 +2188,7 @@ impl HostWindow {
         }
         self.note_cell_actions(actions);
         self.cell_menu_popup(ui, app, tab, &listed);
+        self.asset_menu_popup(ui, app, tab);
     }
 
     /// The recipe's own keys, as Jupyter has them, acting on any tab that
@@ -2128,7 +2222,7 @@ impl HostWindow {
                 ui.memory_mut(|memory| memory.surrender_focus(egui::Id::new(("cell-prompt", &id))));
                 self.commit_draft(app, tab, &listed[index]);
             }
-            self.start_recipe_run(app, tab, &id);
+            self.ask_recipe_run(app, tab, &id);
             if run_down {
                 match listed.get(index + 1) {
                     Some(next) => self.send(app, HostMessage::SelectCell { tab: tab.to_string(), cell: next.id.clone() }),
@@ -2187,6 +2281,50 @@ impl HostWindow {
 
     /// The "…" menu of a recipe cell: back, "n/N", forward, up, down, and
     /// delete, each a protocol message to the cell's owner.
+    /// An asset's menu in a step's gallery, as rc-asset-menu shows it: Edit
+    /// opens the asset in the workspace that edits it; Ignore, on an asset
+    /// out of date, keeps it with Skills' `keep` through the runner, as a
+    /// workspace's Ignore does, and its outline clears with the next read.
+    fn asset_menu_popup(&mut self, ui: &mut egui::Ui, app: usize, tab: &str) {
+        let Some((cell, path, at, outlined)) = self.asset_menu.clone() else {
+            return;
+        };
+        let mut chosen: Option<&'static str> = None;
+        let area = egui::Area::new(egui::Id::new(("asset-menu", &cell, &path)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(at.right() - 12.0, at.center().y - 22.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).fill(Color32::WHITE).corner_radius(8.0).inner_margin(egui::Margin::symmetric(4, 4)).show(ui, |ui| {
+                    ui.set_min_width(140.0);
+                    for (word, enabled) in [("Edit", true), ("Ignore", outlined)] {
+                        let text = egui::RichText::new(word).font(crate::typescale::body());
+                        if ui.add_enabled(enabled, egui::Button::new(text).frame(false).min_size(egui::vec2(132.0, 28.0))).clicked() {
+                            chosen = Some(word);
+                        }
+                    }
+                });
+            });
+        let pressed_away = ui.input(|input| input.pointer.any_pressed())
+            && ui.input(|input| input.pointer.interact_pos()).is_some_and(|pos| !area.response.rect.contains(pos) && !at.contains(pos));
+        match chosen {
+            Some("Edit") => {
+                self.asset_menu = None;
+                if let Err(reason) = self.open_in(&path, crate::prompt_page::media_type(&path)) {
+                    self.tell(reason);
+                }
+            }
+            Some(_) => {
+                self.asset_menu = None;
+                if let Some(started) = self.apps.get_mut(app) {
+                    let item = protocol::ItemRef { path: String::new(), item: Some(cell) };
+                    started.running.declared.take_asks.push_back((tab.to_string(), item, path, crate::process::TakeAsk::Ignore));
+                }
+            }
+            None if pressed_away || ui.input(|input| input.key_pressed(egui::Key::Escape)) => self.asset_menu = None,
+            None => {}
+        }
+    }
+
     fn cell_menu_popup(&mut self, ui: &mut egui::Ui, app: usize, tab: &str, listed: &[protocol::Cell]) {
         let Some((id, at)) = self.cell_menu.clone() else {
             return;
