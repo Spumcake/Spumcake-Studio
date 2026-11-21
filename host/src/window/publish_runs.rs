@@ -611,7 +611,7 @@ fn carry(place: &Place, card: &Card, commit: bool) -> Result<(String, Option<u32
     let (artifact, file, request, made_from, with) = match &card.asked {
         Asked::Publish { artifact, source, from, with, sources, .. } => {
             if source.starts_with("work/") {
-                let stem = Path::new(source).file_stem().map(|stem| stem.to_string_lossy().to_string()).unwrap_or_else(|| String::from("published"));
+                let stem = Path::new(source).file_stem().map(|stem| undated(&stem.to_string_lossy()).to_string()).unwrap_or_else(|| String::from("published"));
                 // request.py names a resource by the minute and its name, so
                 // a second publish within the minute takes the next name.
                 let mut printed = Err(String::new());
@@ -1001,7 +1001,7 @@ fn save_iteration(place: &Place, path: &str, source: &str) -> Result<Option<Stri
     .into_iter()
     .filter(|(name, _)| canon.files.contains_key(name))
     .collect();
-    let stem = Path::new(source).file_stem().map(|stem| stem.to_string_lossy().to_string()).unwrap_or_else(|| String::from("iteration"));
+    let stem = Path::new(source).file_stem().map(|stem| undated(&stem.to_string_lossy()).to_string()).unwrap_or_else(|| String::from("iteration"));
     let mut printed = Err(String::new());
     for n in 1..10 {
         let name = if n == 1 { stem.clone() } else { format!("{stem}-{n}") };
@@ -1025,6 +1025,17 @@ fn save_iteration(place: &Place, path: &str, source: &str) -> Result<Option<Stri
         place.script("pipeline.py", &args)?;
     }
     Ok(Some(filed))
+}
+
+/// A file's name without the date an earlier filing put before it, as
+/// `2026-11-10_03-05-` or, once a name is made a slug, `2026-11-10-03-05-`,
+/// so a new filing, which adds its own, never carries two.
+fn undated(stem: &str) -> &str {
+    let bytes = stem.as_bytes();
+    let digits = |range: std::ops::Range<usize>| bytes.get(range).is_some_and(|part| part.iter().all(u8::is_ascii_digit));
+    let dated = digits(0..4) && bytes.get(4) == Some(&b'-') && digits(5..7) && bytes.get(7) == Some(&b'-') && digits(8..10)
+        && matches!(bytes.get(10), Some(b'_' | b'-')) && digits(11..13) && bytes.get(13) == Some(&b'-') && digits(14..16) && bytes.get(16) == Some(&b'-');
+    if dated && stem.len() > 17 { &stem[17..] } else { stem }
 }
 
 /// "1 take" or "3 takes".
@@ -1053,7 +1064,7 @@ fn document_at(place: &Place, path: &str) -> Result<Option<String>, String> {
 fn save_document(place: &Place, artifact: &str, path: &str, source: &str) -> Result<String, String> {
     let canon = crate::prompt_page::read_canon(&place.scripts, &place.folder, &place.vars, &place.pipeline)?;
     let sources: Vec<(String, String)> = version_sources(place, artifact, path).unwrap_or_default().into_iter().filter(|(name, _)| name != artifact && canon.files.contains_key(name)).collect();
-    let stem = Path::new(source).file_stem().map(|stem| stem.to_string_lossy().to_string()).unwrap_or_else(|| String::from("document"));
+    let stem = Path::new(source).file_stem().map(|stem| undated(&stem.to_string_lossy()).to_string()).unwrap_or_else(|| String::from("document"));
     let mut printed = Err(String::new());
     for n in 1..10 {
         let name = if n == 1 { stem.clone() } else { format!("{stem}-{n}") };
@@ -1784,8 +1795,14 @@ mod tests {
         skills("pipeline.py", &["publish", "001", "the diner: beat sheet", "--file", &first, "--chain", "the story"]);
         let place = Place { folder: folder.clone(), scripts: PathBuf::from(&scripts), vars: Vec::new(), pipeline: String::from("001") };
         assert_eq!(iteration_warning(&place, &first), Ok(None), "a document's Save asked first");
-        std::fs::write(folder.join("work/beats-2.md"), "# Beats\nThe bell rings.\n").unwrap();
-        let saved = save_iteration(&place, &first, "work/beats-2.md").unwrap().expect("nothing was filed");
+        // The edit is written under the old file's own name, as a recipe's
+        // block is, and filed with one date.
+        let edit = format!("work/{}", Path::new(&first).file_name().unwrap().to_string_lossy());
+        std::fs::write(folder.join(&edit), "# Beats\nThe bell rings.\n").unwrap();
+        let saved = save_iteration(&place, &first, &edit).unwrap().expect("nothing was filed");
+        let name = Path::new(&saved).file_name().unwrap().to_string_lossy().to_string();
+        let rest = undated(&name);
+        assert!(rest != name && rest.starts_with("beats") && undated(rest) == rest, "the filed edit kept the old file's date: {saved}");
         let canon = crate::prompt_page::read_canon(&place.scripts, &folder, &[], "001").unwrap();
         assert_eq!(canon.files.get("the diner: beat sheet"), Some(&saved), "the Save was not published as the document's next version");
         let records = std::fs::read_to_string(folder.join("prompts/resources/records.jsonl")).unwrap();
@@ -1812,6 +1829,17 @@ mod tests {
         let (_, made_from) = iteration_warning(&place, &layout).unwrap().expect("a Save on a layout a document was written from gave no warning");
         assert!(made_from.starts_with("1 block in "), "{made_from}");
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Catches a filed edit named with two dates, the old file's kept after
+    /// the new one.
+    #[test]
+    fn a_filed_edit_keeps_one_date() {
+        assert_eq!(undated("2026-11-10-03-05-diner-beat-sheet"), "diner-beat-sheet");
+        assert_eq!(undated("2026-11-10_03-05-diner-beat-sheet"), "diner-beat-sheet");
+        assert_eq!(undated("diner-beat-sheet"), "diner-beat-sheet");
+        assert_eq!(undated("2026-11-10-03-05-"), "2026-11-10-03-05-");
+        assert_eq!(undated("2026-keyframe"), "2026-keyframe");
     }
 
     /// Catches the warning naming cells by their steps' lowercase names, as
