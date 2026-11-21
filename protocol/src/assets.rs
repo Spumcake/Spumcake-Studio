@@ -40,6 +40,12 @@ pub struct Iterated {
 pub struct Iterations {
     next: HashMap<String, Vec<Iterated>>,
     before: HashMap<String, Vec<String>>,
+    /// Each file a script step's `run` filed, by the step's chain and name.
+    ran: HashMap<String, (String, String)>,
+    /// Each publish that only `replaced` a version, as its time, file, the
+    /// version it replaced, and its artifact: an iteration when the file is
+    /// a rebuild by the step that makes that artifact (`with_steps`).
+    replaced: Vec<(String, String, String, String)>,
 }
 
 impl Iterations {
@@ -55,6 +61,13 @@ impl Iterations {
             }
         }
         for event in run_logs.iter().flat_map(|log| json_lines(log)) {
+            if text(&event, "event") == Some("run")
+                && let (Some(chain), Some(step)) = (text(&event, "chain"), text(&event, "step"))
+            {
+                for file in event.get("files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                    found.ran.insert(file.to_string(), (chain.to_string(), step.to_string()));
+                }
+            }
             if text(&event, "event") != Some("publish") {
                 continue;
             }
@@ -68,8 +81,34 @@ impl Iterations {
             if let Some(of) = text(&event, "fixes") {
                 found.add(of, file, at, true);
             }
+            if let (Some(of), None, None, Some(artifact)) = (text(&event, "replaced"), text(&event, "edited_from"), text(&event, "fixes"), text(&event, "artifact")) {
+                found.replaced.push((at.to_string(), file.to_string(), of.to_string(), artifact.to_string()));
+            }
         }
-        for later in found.next.values_mut() {
+        found.order();
+        found
+    }
+
+    /// With which step makes which artifact, as canon has it, by chain,
+    /// step, and artifact: a script step's rebuild, filed by a `run` of the
+    /// step that makes the artifact and published in place of its last
+    /// version, is that version's next iteration, never a fix. A request's
+    /// take put in use stays an asset of its own.
+    pub fn with_steps<'a>(mut self, makes: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) -> Self {
+        let makes: HashMap<(&str, &str), &str> = makes.into_iter().map(|(chain, step, artifact)| ((chain, step), artifact)).collect();
+        for (at, file, of, artifact) in std::mem::take(&mut self.replaced) {
+            let rebuilt = self.ran.get(&file).and_then(|(chain, step)| makes.get(&(chain.as_str(), step.as_str()))).is_some_and(|made| *made == artifact);
+            if rebuilt {
+                self.add(&of, &file, &at, false);
+            }
+        }
+        self.order();
+        self
+    }
+
+    /// Each file's iterations oldest first, each once.
+    fn order(&mut self) {
+        for later in self.next.values_mut() {
             later.sort_by(|a, b| (&a.at, &a.file).cmp(&(&b.at, &b.file)));
             // A file filed and then published as an iteration is one
             // iteration, at its first, and a fix when either says so.
@@ -82,7 +121,6 @@ impl Iterations {
             }
             *later = kept;
         }
-        found
     }
 
     fn add(&mut self, of: &str, file: &str, at: &str, fix: bool) {
@@ -223,5 +261,20 @@ mod tests {
         assert_eq!(with, ["library/A.png", "library/B.png"]);
         assert_eq!(iterates_and_fixes.latest("library/A.png"), "prompts/resources/F.png");
         assert_eq!(iterates_and_fixes.first("prompts/resources/F.png"), "library/B.png");
+        // A script step's rebuild published in place of its last version is
+        // its next iteration, not a fix; a request's take put in use in
+        // place of another is not, nor a rebuild by another step.
+        let rebuilt = Iterations::from_text("", &[&lines(&[
+            serde_json::json!({ "event": "run", "at": "2026-11-20T10:00:00Z", "chain": "the line-art shot", "step": "composite", "files": ["prompts/resources/composite-2.mp4"] }),
+            serde_json::json!({ "event": "publish", "at": "2026-11-20T10:00:01Z", "artifact": "Last order: composite", "file": "prompts/resources/composite-2.mp4", "replaced": "prompts/resources/composite.mp4" }),
+            serde_json::json!({ "event": "run", "at": "2026-11-20T11:00:00Z", "chain": "the line-art shot", "step": "other", "files": ["prompts/resources/other.mp4"] }),
+            serde_json::json!({ "event": "publish", "at": "2026-11-20T11:00:01Z", "artifact": "Last order: composite", "file": "prompts/resources/other.mp4", "replaced": "prompts/resources/composite-2.mp4" }),
+            serde_json::json!({ "event": "publish", "at": "2026-11-20T12:00:00Z", "artifact": "Last order: keyframe", "file": "library/take-4.png", "replaced": "library/take-3.png" }),
+        ])]);
+        assert_eq!(rebuilt.next("prompts/resources/composite.mp4"), [], "read as an iteration before the steps were known");
+        let rebuilt = rebuilt.with_steps([("the line-art shot", "composite", "Last order: composite"), ("the line-art shot", "keyframe", "Last order: keyframe")]);
+        assert_eq!(rebuilt.stack("prompts/resources/composite.mp4"), ["prompts/resources/composite.mp4", "prompts/resources/composite-2.mp4"]);
+        assert!(!rebuilt.next("prompts/resources/composite.mp4")[0].fix, "a rebuild was marked a fix");
+        assert_eq!(rebuilt.stack("library/take-4.png"), ["library/take-4.png"], "a request's take was read as an iteration");
     }
 }

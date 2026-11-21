@@ -68,7 +68,9 @@ fn read_iterations(folder: &Path) -> protocol::Iterations {
 /// out of date and unverified. Takes appear in the order their reports
 /// started, then the files only canon names.
 pub(crate) fn assets(folder: &Path, canon: &Canon, touches: &Value) -> Vec<Asset> {
-    let next = read_iterations(folder);
+    // A script step's rebuild is its artifact's next iteration, as canon
+    // says which step makes which artifact.
+    let next = read_iterations(folder).with_steps(canon.step_artifacts.iter().map(|((chain, step), artifact)| (chain.as_str(), step.as_str(), artifact.as_str())));
     let iterated: HashSet<&str> = next.iterated().map(|(file, _)| file).collect();
     // Each take, with the step its report names; and every file a report
     // names as a reference it sent, an asset too, outside any cell. Research

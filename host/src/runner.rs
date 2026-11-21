@@ -2017,6 +2017,15 @@ mod tests {
         assert!(first.ok, "{:?}", first.output);
         assert_eq!(canon(), first.output["published"]["file"].as_str().unwrap(), "the first build was not published as its artifact");
         assert_eq!(first.output["published"]["fix"], false);
+        // Rebuilt again with nothing changed, it is published plainly, and
+        // Library shows it as the first build's next iteration, not a fix.
+        let again = rebuild("composite");
+        assert_eq!(again.output["published"]["fix"], false, "a rebuild of a step not out of date was marked a fix");
+        let assets = crate::assets::read_assets(Path::new(&scripts), &folder, &[], "001").unwrap();
+        let composite = assets.iter().find(|asset| asset.first == first.output["published"]["file"].as_str().unwrap()).expect("the first build is no asset");
+        assert_eq!(composite.files().count(), 2, "the rebuild is not the first build's iteration: {composite:?}");
+        assert!(!composite.iterations[0].fix);
+        assert_eq!(composite.canonical(), again.output["published"]["file"].as_str().unwrap());
         // The layout rebuilt, so Skills outlines the composite made from it;
         // its rebuild is the fix.
         assert!(rebuild("layout").ok);
@@ -2025,7 +2034,7 @@ mod tests {
         assert_eq!(second.output["published"]["fix"], true, "an outlined step's rebuild was not published as its fix: {:?}", second.output);
         assert_eq!(canon(), second.output["published"]["file"].as_str().unwrap());
         let log = std::fs::read_to_string(folder.join("pipeline/001/runs.jsonl")).unwrap();
-        assert!(log.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).any(|event| event["event"] == "publish" && event["fixes"] == first.output["published"]["file"]), "the rebuild does not fix the first build: {log}");
+        assert!(log.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).any(|event| event["event"] == "publish" && event["fixes"] == again.output["published"]["file"]), "the rebuild does not fix the build before it: {log}");
         let _ = std::fs::remove_dir_all(&folder);
     }
 
