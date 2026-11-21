@@ -30,7 +30,7 @@ The Video Generator is the Image Generator for video, as the owner set on 2026-1
 - `src/session/mix.rs` — the take's own sound and the tab's sound layers: the Layers and Properties pages, Open sound as layer…, the tracks the Player mixes, the rows under the scrubber, and the mix's arguments (`mix_args`).
 - `src/session/deliver.rs` — Deliver…: sound layers filed, the mix made, and the host's card answered, with the notices.
 - `src/session/animatic.rs` — the shot's animatic: the Start frame row's menu, the frame at the playhead filed and put in the Start frame, and the pre-vis check's animatic frame for the take shown.
-- `src/waveform.rs` — a take's sound decoded once for each file on a thread of its own, its peaks, its waveform drawn at any size, and a WAV's cue points read from its RIFF chunks (`wav_cues`).
+- `src/waveform.rs` — a take's sound decoded once for each file on a thread of its own, its peaks and its waveform drawn at any size, both by `media::waveform`, a layer's span, and a WAV's cue points read from its RIFF chunks (`wav_cues`).
 - `src/declare.rs` — the toolbar with its tools and the notes tool's settings row, the menu, the keys, the filmstrip with its rounds and a take's menu, the transport row (`transport`), the panel's Prompt page (`prompt_cell`), and the tab list.
 - `src/assist.rs` — the assistant's "Video Generator" tool group.
 - `src/files.rs` — the `.vgx` file and whole-file writes.

@@ -19,8 +19,6 @@ pub const RATE: u32 = 48_000;
 const PEAKS: usize = 4096;
 /// A waveform row's height, in pixels.
 pub const HEIGHT: u32 = 24;
-/// The waveform's gray, on clear.
-const INK: [u8; 4] = [120, 120, 128, 255];
 
 /// A take's sound, once decoded.
 pub enum Heard {
@@ -104,18 +102,9 @@ impl Sounds {
 }
 
 /// The loudest sample of each of `count` equal spans of a sound, from 0
-/// to 1.
+/// to 1, as `media::waveform` reads them.
 pub fn peaks(sound: &Sound, count: usize) -> Vec<f32> {
-    let frames = sound.len();
-    if frames == 0 || count == 0 {
-        return Vec::new();
-    }
-    (0..count)
-        .map(|span| {
-            let (from, to) = (span * frames / count, ((span + 1) * frames / count).max(span * frames / count + 1).min(frames));
-            sound.samples[from * Sound::CHANNELS..to * Sound::CHANNELS].iter().fold(0.0f32, |most, sample| most.max(sample.abs()))
-        })
-        .collect()
+    media::waveform::peaks(sound, count)
 }
 
 /// A waveform `width` wide and `HEIGHT` tall, drawn from `peaks`: each
@@ -126,28 +115,10 @@ pub fn draw(peaks: &[f32], width: u32) -> Rgba {
 }
 
 /// A waveform `width` × `height`, drawn as `draw` draws the transport
-/// row's, as a sound's preview is.
+/// row's, as a sound's preview is, by `media::waveform`.
 pub fn draw_sized(peaks: &[f32], width: u32, height: u32) -> Rgba {
-    let height = height.max(2);
-    let mut image = Rgba::new(width.max(1), height, [0, 0, 0, 0]);
-    if peaks.is_empty() {
-        return image;
-    }
-    // Drawn against the sound's own loudest peak, so a quiet track, a room
-    // tone with a door in it, still shows where its sounds are.
-    let loudest_of_all = peaks.iter().fold(0.0f32, |most, peak| most.max(*peak));
-    let scale = if loudest_of_all > 0.0 { 1.0 / loudest_of_all } else { 1.0 };
-    let middle = height as f32 / 2.0;
-    for x in 0..image.width {
-        let (from, to) = (x as usize * peaks.len() / image.width as usize, ((x as usize + 1) * peaks.len() / image.width as usize).min(peaks.len()));
-        let loudest = peaks[from.min(peaks.len() - 1)..to.max(from + 1).min(peaks.len())].iter().fold(0.0f32, |most, peak| most.max(*peak));
-        let reach = ((loudest * scale).clamp(0.0, 1.0) * middle).max(0.5);
-        let (top, bottom) = ((middle - reach).floor().max(0.0) as u32, ((middle + reach).ceil() as u32).min(height));
-        for y in top..bottom {
-            image.set(x, y, INK);
-        }
-    }
-    image
+    let (width, height) = (width.max(1), height.max(2));
+    Rgba { width, height, data: media::waveform::draw(peaks, width, height) }
 }
 
 /// A waveform row `width` × `height` with the sound drawn only from `from`
@@ -235,6 +206,7 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use media::waveform::INK;
 
     /// A WAV of `samples` silent 16-bit mono samples at `rate`, with a
     /// `cue ` chunk of `cues`, (id, sample offset), and a `LIST` `adtl`
