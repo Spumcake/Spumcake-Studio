@@ -28,6 +28,7 @@ mod previews;
 mod project_tab;
 mod prompt_runs;
 mod publish_runs;
+pub(crate) use publish_runs::{SAVE_ITERATION, SAVE_ITERATION_TITLE, rebuild_warning};
 mod publishing;
 mod settings;
 #[cfg(test)]

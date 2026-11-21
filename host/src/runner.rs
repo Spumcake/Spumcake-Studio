@@ -378,12 +378,30 @@ pub(crate) enum Asking {
     Searches { call: String, tool: String, searches: Vec<(String, bool)>, why: String },
     /// One file to download, with its page and licence, and where it waits.
     Download { call: String, tool: String, url: String, page: String, licence: String, to: String },
+    /// A script step rebuilt by hand whose artifact other work uses: asked
+    /// before it goes into use, as a Save of a take in use is, with the
+    /// warning and what was made from it.
+    Rebuild { call: String, tool: String, warning: String, made_from: String, rebuild: Rebuild },
+}
+
+/// A script step's take rebuilt by hand, waiting to be published as its
+/// artifact's next version.
+#[derive(Clone, Debug)]
+pub(crate) struct Rebuild {
+    scripts: PathBuf,
+    cwd: PathBuf,
+    vars: Vec<(String, String)>,
+    pipeline: String,
+    step: FixStep,
+    take: String,
+    outlined: bool,
+    output: Value,
 }
 
 impl Asking {
     fn call(&self) -> (&str, &str) {
         match self {
-            Asking::Command { call, tool, .. } | Asking::Plans { call, tool, .. } | Asking::Searches { call, tool, .. } | Asking::Download { call, tool, .. } => (call, tool),
+            Asking::Command { call, tool, .. } | Asking::Plans { call, tool, .. } | Asking::Searches { call, tool, .. } | Asking::Download { call, tool, .. } | Asking::Rebuild { call, tool, .. } => (call, tool),
         }
     }
 }
@@ -507,6 +525,32 @@ pub(crate) const STOPPED_WITHOUT_WORDS: &str = "It stopped without saying why.";
 
 /// The approved take refusal for anything else, as Use this take says it.
 const TAKE_NOT_PUBLISHED: &str = "The take could not be put in use.";
+
+/// A rebuilt script step's take published as its artifact's next version.
+fn publish_rebuilt(call: &str, rebuild: Rebuild) -> ToolResult {
+    let Rebuild { scripts, cwd, vars, pipeline, step, take, outlined, mut output } = rebuild;
+    match publish_take(&scripts, &cwd, &vars, &pipeline, &step, &take, None, outlined) {
+        Ok(()) => {
+            output["published"] = json!({ "artifact": step.artifact, "file": take, "fix": outlined });
+            ToolResult { call: call.to_string(), ok: true, output, images: Vec::new() }
+        }
+        Err(reason) => {
+            output["error"] = json!(TAKE_NOT_PUBLISHED);
+            output["detail"] = json!(reason);
+            ToolResult { call: call.to_string(), ok: false, output, images: Vec::new() }
+        }
+    }
+}
+
+/// A rebuild the user kept out of use: it stays a take, and canon is as it
+/// was.
+fn kept_rebuild(asking: Asking) -> Option<ToolResult> {
+    let Asking::Rebuild { call, rebuild, .. } = asking else { return None };
+    let mut output = rebuild.output;
+    output["take"] = json!(rebuild.take);
+    output["kept"] = json!("Not put in use: the rebuild is kept as a take, and canon is as it was.");
+    Some(ToolResult { call, ok: true, output, images: Vec::new() })
+}
 
 /// The step a `pipeline.py rerun <n> --step <chain> <step>` rebuilds.
 fn rebuilt_step(argv: &[String]) -> Option<(String, String, String)> {
@@ -928,9 +972,15 @@ struct Job {
 /// searches, or a download.
 struct Task {
     call: String,
-    done: std::thread::JoinHandle<ToolResult>,
+    done: std::thread::JoinHandle<TaskEnd>,
     /// Set by Stop: searches not yet sent are not sent.
     stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// How a task ends: with its answer, or with a question for the user first.
+enum TaskEnd {
+    Answer(ToolResult),
+    Ask(Asking),
 }
 
 /// The runner: what waits for the user's yes, and what runs.
@@ -1270,6 +1320,11 @@ impl Runner {
 
     /// Runs research on a thread of its own; its answer comes from `poll`.
     fn spawn(&mut self, call: &str, work: impl FnOnce(&std::sync::atomic::AtomicBool) -> ToolResult + Send + 'static) {
+        self.spawn_ending(call, move |stop| TaskEnd::Answer(work(stop)));
+    }
+
+    /// A task that may end by asking the user first.
+    fn spawn_ending(&mut self, call: &str, work: impl FnOnce(&std::sync::atomic::AtomicBool) -> TaskEnd + Send + 'static) {
         let ctx = self.ctx.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopped = stop.clone();
@@ -1285,41 +1340,36 @@ impl Runner {
 
     /// A script step's take, rebuilt by hand, published as its artifact's
     /// next version: with `--fixes` when Skills had it out of date, as a fix
-    /// is, else as a plain new version.
+    /// is, else as a plain new version. When other work uses the artifact,
+    /// the user is asked first, as a Save of a take in use asks.
     fn publish_rebuild(&mut self, call: &str, pipeline: String, chain: String, step: String, mut output: Value, all: String) {
-        let (answered, cwd, vars) = (call.to_string(), self.cwd.clone(), self.env.clone());
+        let (answered, cwd, vars, tool) = (call.to_string(), self.cwd.clone(), self.env.clone(), String::new());
         let Some(scripts) = self.scripts.clone() else {
             let missing = failed(call, crate::skills_checkout::MISSING);
             return self.spawn(call, move |_| missing);
         };
-        self.spawn(call, move |_| {
+        self.spawn_ending(call, move |_| {
             let made = all.lines().rev().find_map(|line| serde_json::from_str::<Value>(line.trim()).ok().filter(|made| made.get("files").is_some())).unwrap_or(Value::Null);
             let Some(take) = made.get("files").and_then(Value::as_array).and_then(|files| files.first()).and_then(Value::as_str).map(String::from) else {
                 output["error"] = json!(FIX_NO_FILE.replace("<artifact>", &step));
-                return ToolResult { call: answered, ok: false, output, images: Vec::new() };
+                return TaskEnd::Answer(ToolResult { call: answered, ok: false, output, images: Vec::new() });
             };
             let query = format!("SELECT artifact FROM step WHERE chain='{}' AND name='{}'", chain.replace('\'', "''"), step.replace('\'', "''"));
             let artifact = skills_run(&skills_argv(&scripts, "pipeline.py", &["sql", &pipeline, &query, "--read-only"]), &cwd, &vars).ok().map(|printed| printed.trim().to_string()).filter(|artifact| !artifact.is_empty());
             let Some(artifact) = artifact else {
                 // A step that makes no artifact has nothing to publish.
                 output["take"] = json!(take);
-                return ToolResult { call: answered, ok: true, output, images: Vec::new() };
+                return TaskEnd::Answer(ToolResult { call: answered, ok: true, output, images: Vec::new() });
             };
             let outlined = skills_run(&skills_argv(&scripts, "pipeline.py", &["touches", &pipeline, "--json"]), &cwd, &vars)
                 .ok()
                 .and_then(|printed| serde_json::from_str::<Value>(&printed).ok())
                 .is_some_and(|touches| touches["out_of_date"].as_array().into_iter().flatten().any(|entry| entry["artifact"] == artifact.as_str()));
-            let rebuilt = FixStep { chain, step, artifact: artifact.clone(), hash: String::new(), collect: None, plan: None };
-            match publish_take(&scripts, &cwd, &vars, &pipeline, &rebuilt, &take, None, outlined) {
-                Ok(()) => {
-                    output["published"] = json!({ "artifact": artifact, "file": take, "fix": outlined });
-                    ToolResult { call: answered, ok: true, output, images: Vec::new() }
-                }
-                Err(reason) => {
-                    output["error"] = json!(TAKE_NOT_PUBLISHED);
-                    output["detail"] = json!(reason);
-                    ToolResult { call: answered, ok: false, output, images: Vec::new() }
-                }
+            let warning = crate::window::rebuild_warning(&scripts, &cwd, &vars, &pipeline, &artifact).ok().flatten();
+            let rebuild = Rebuild { scripts, cwd, vars, pipeline, step: FixStep { chain, step, artifact, hash: String::new(), collect: None, plan: None }, take, outlined, output };
+            match warning {
+                Some((warning, made_from)) => TaskEnd::Ask(Asking::Rebuild { call: answered, tool, warning, made_from, rebuild }),
+                None => TaskEnd::Answer(publish_rebuilt(&answered, rebuild)),
             }
         });
     }
@@ -1504,6 +1554,16 @@ impl Runner {
     /// starts; otherwise the call is answered at once.
     pub(crate) fn answer(&mut self, approved: bool) -> Option<ToolResult> {
         let asking = self.asking.take()?;
+        // A rebuild already made: a yes puts it in use, a Cancel keeps it
+        // as a take, with canon as it was.
+        if let Asking::Rebuild { call, rebuild, .. } = asking {
+            if !approved {
+                return kept_rebuild(Asking::Rebuild { call, tool: String::new(), warning: String::new(), made_from: String::new(), rebuild });
+            }
+            let answered = call.clone();
+            self.spawn(&call, move |_| publish_rebuilt(&answered, rebuild));
+            return None;
+        }
         let (call, tool) = asking.call();
         let (call, tool) = (call.to_string(), tool.to_string());
         if !approved {
@@ -1548,6 +1608,8 @@ impl Runner {
                 self.download(&call, url, page, licence, to);
                 return None;
             }
+            // Answered above, before anything else.
+            Asking::Rebuild { .. } => return None,
         };
         let first = runs.remove(0);
         match self.start(&call, &tool, first, runs, String::new(), spending) {
@@ -1681,7 +1743,13 @@ impl Runner {
         for task in std::mem::take(&mut self.tasks) {
             if task.done.is_finished() {
                 let call = task.call.clone();
-                answers.push(task.done.join().unwrap_or_else(|_| failed(&call, "The research stopped unexpectedly.")));
+                match task.done.join() {
+                    Ok(TaskEnd::Answer(answer)) => answers.push(answer),
+                    Ok(TaskEnd::Ask(asking)) if self.asking.is_none() => self.asking = Some(asking),
+                    // Another card is open: the rebuild waits as a take.
+                    Ok(TaskEnd::Ask(asking)) => answers.extend(kept_rebuild(asking)),
+                    Err(_) => answers.push(failed(&call, "The research stopped unexpectedly.")),
+                }
             } else {
                 self.tasks.push(task);
             }
@@ -2000,7 +2068,9 @@ mod tests {
         harness(&["chain", "001", "the diner", "--order", "01"]);
         harness(&["step", "001", "the diner", "layout", "--order", "1", "--skill", "build-previs", "--endpoint", r#"{"kind": "script", "outputs": [".build/layout.png"]}"#, "--script", "python3 prompts/resources/make.py .build/layout.png layout", "--artifact", "the diner: layout"]);
         harness(&["step", "001", "the diner", "composite", "--order", "2", "--skill", "build-animatic", "--endpoint", r#"{"kind": "script", "outputs": [".build/out.png"]}"#, "--script", "python3 prompts/resources/make.py .build/out.png composite", "--refs", r#"[{"artifact": "the diner: layout", "role": "the layout"}]"#, "--artifact", "the diner: composite"]);
-        let rebuild = |step: &str| {
+        // A rebuild, answered `yes` on the warning when other work uses what
+        // it rebuilds; None where no warning may come.
+        let rebuild_answered = |step: &str, yes: Option<bool>| {
             let mut runner = Runner::default();
             runner.assume_prerequisites(&folder);
             let env = ScriptEnv { scripts: Some(PathBuf::from(&scripts)), ..ScriptEnv::default() };
@@ -2014,10 +2084,19 @@ mod tests {
                 if let Some(answer) = runner.poll().0.pop() {
                     break answer;
                 }
+                if let Some(Asking::Rebuild { warning, made_from, .. }) = runner.asking() {
+                    let yes = yes.unwrap_or_else(|| panic!("{step}'s rebuild asked first, though nothing uses it: {warning} {made_from}"));
+                    assert!(warning.ends_with("is in use as a dependency, and new iterations would break canonical consistency."), "{warning}");
+                    assert!(made_from.starts_with("1 take in "), "{made_from}");
+                    if let Some(answer) = runner.answer(yes) {
+                        break answer;
+                    }
+                }
                 assert!(start.elapsed().as_secs() < 60, "the rebuild never ended");
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         };
+        let rebuild = |step: &str| rebuild_answered(step, None);
         let canon = || harness(&["sql", "001", "SELECT file FROM artifact WHERE id='the diner: composite'", "--read-only"]).trim().to_string();
         assert!(rebuild("layout").ok);
         let first = rebuild("composite");
@@ -2033,9 +2112,18 @@ mod tests {
         assert_eq!(composite.files().count(), 2, "the rebuild is not the first build's iteration: {composite:?}");
         assert!(!composite.iterations[0].fix);
         assert_eq!(composite.canonical(), again.output["published"]["file"].as_str().unwrap());
-        // The layout rebuilt, so Skills outlines the composite made from it;
-        // its rebuild is the fix.
-        assert!(rebuild("layout").ok);
+        // The layout, which the composite was made from, asks before its
+        // rebuild goes into use; Cancel keeps the rebuild as a take, with
+        // canon as it was.
+        let layout = || harness(&["sql", "001", "SELECT file FROM artifact WHERE id='the diner: layout'", "--read-only"]).trim().to_string();
+        let before = layout();
+        let kept = rebuild_answered("layout", Some(false));
+        assert!(kept.ok && kept.output.get("published").is_none(), "{:?}", kept.output);
+        assert_eq!(layout(), before, "a cancelled rebuild changed canon");
+        assert!(folder.join(kept.output["take"].as_str().unwrap()).is_file(), "the cancelled rebuild's take is gone");
+        // On a yes it goes into use, and Skills outlines the composite made
+        // from it; the composite's rebuild is the fix.
+        assert!(rebuild_answered("layout", Some(true)).output.get("published").is_some());
         let second = rebuild("composite");
         assert!(second.ok, "{:?}", second.output);
         assert_eq!(second.output["published"]["fix"], true, "an outlined step's rebuild was not published as its fix: {:?}", second.output);
@@ -2552,5 +2640,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 }
+
 
 

@@ -219,6 +219,11 @@ fn lines(asking: &Asking, model_name: &dyn Fn(&str) -> String) -> (Vec<Line>, St
             lines.push(Line::Muted(to.clone()));
             (lines, String::from("Download"))
         }
+        // A rebuild whose artifact other work uses, asked as a Save is.
+        Asking::Rebuild { warning, made_from, .. } => {
+            let lines = vec![Line::Title(String::from(crate::window::SAVE_ITERATION_TITLE)), Line::Muted(warning.clone()), Line::Muted(made_from.clone())];
+            (lines, String::from(crate::window::SAVE_ITERATION))
+        }
     }
 }
 

@@ -79,8 +79,8 @@ enum TakeDone {
 }
 
 /// The warning's title, as `ig-dependency-warning` shows it.
-const SAVE_ITERATION_TITLE: &str = "Save a new iteration?";
-const SAVE_ITERATION: &str = "Save iteration";
+pub(crate) const SAVE_ITERATION_TITLE: &str = "Save a new iteration?";
+pub(crate) const SAVE_ITERATION: &str = "Save iteration";
 /// A take Use cannot put in use, since no recipe's step makes it.
 const IN_NO_RECIPE: &str = "This take is in no recipe yet, so it cannot be put in use.";
 /// A step that names no artifact to publish a take as.
@@ -1040,6 +1040,15 @@ fn undated(stem: &str) -> &str {
     let dated = digits(0..4) && bytes.get(4) == Some(&b'-') && digits(5..7) && bytes.get(7) == Some(&b'-') && digits(8..10)
         && matches!(bytes.get(10), Some(b'_' | b'-')) && digits(11..13) && bytes.get(13) == Some(&b'-') && digits(14..16) && bytes.get(16) == Some(&b'-');
     if dated && stem.len() > 17 { &stem[17..] } else { stem }
+}
+
+/// The warning a script step's rebuild by hand asks first with, as a Save
+/// of its artifact's take in use would, or none when nothing uses it.
+pub(crate) fn rebuild_warning(scripts: &Path, folder: &Path, vars: &[(String, String)], pipeline: &str, artifact: &str) -> Result<Option<(String, String)>, String> {
+    let place = Place { folder: folder.to_path_buf(), scripts: scripts.to_path_buf(), vars: vars.to_vec(), pipeline: pipeline.to_string() };
+    let canon = crate::prompt_page::read_canon(scripts, folder, vars, pipeline)?;
+    let Some(file) = canon.files.get(artifact) else { return Ok(None) };
+    iteration_warning(&place, file)
 }
 
 /// "1 take" or "3 takes".
