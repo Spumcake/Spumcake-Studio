@@ -222,9 +222,39 @@ pub(crate) fn read_step(scripts: &Path, folder: &Path, setup: &[(String, String)
     serde_json::from_str(&text).map_err(|error| format!("The step could not be read: {error}"))
 }
 
+/// What a step makes, read as Skills reads it: a script step from the files
+/// its endpoint outputs; a step the agent writes, a written document; a
+/// model step from its model's entry in its skill's `models.json`, then, for
+/// a model it names, in project-requests', in the Skills checkout beside
+/// `scripts`; none when nothing says.
+pub(crate) fn step_makes(scripts: &Path, step: &Value) -> Option<String> {
+    let endpoint: Value = step.get("endpoint").and_then(Value::as_str).and_then(|endpoint| serde_json::from_str(endpoint).ok())?;
+    if endpoint.get("kind").and_then(Value::as_str) == Some("script") {
+        let outputs: Vec<&str> = endpoint.get("outputs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        return protocol::canon::script_makes(&outputs).map(String::from);
+    }
+    // A step the agent writes makes a written document, as Skills reads it.
+    if endpoint.get("kind").and_then(Value::as_str) == Some("agent") {
+        return Some(String::from("text"));
+    }
+    let model = endpoint.get("model").and_then(Value::as_str);
+    let checkout = scripts.parent()?;
+    let skill = step.get("skill").and_then(Value::as_str).filter(|skill| !skill.is_empty());
+    // project-requests' models are every model's, so only a model it names
+    // says anything there.
+    let fallback = model.map(|_| "project-requests");
+    skill.into_iter().chain(fallback).find_map(|skill| {
+        let models: Value = serde_json::from_str(&std::fs::read_to_string(checkout.join("skills").join(skill).join("models.json")).ok()?).ok()?;
+        protocol::canon::skill_makes(&models, model).map(String::from)
+    })
+}
+
 /// The cell the card shows for a step: the declared pointer, filled with
-/// the step's template, references, endpoint, and settings, read now.
-pub(crate) fn step_cell(declared: &Cell, step: &Value, canon: &Canon) -> Cell {
+/// the step's template, references, endpoint, and settings, read now. A
+/// chain's cell declared only as a document or a script, its workspace's
+/// guess from canon.sql alone, shows what the step makes: its artifact's
+/// file, or before it has one, what Skills says it makes, `makes`.
+pub(crate) fn step_cell(declared: &Cell, step: &Value, canon: &Canon, makes: Option<&str>) -> Cell {
     let mut cell = declared.clone();
     let template = step.get("template").and_then(Value::as_str).unwrap_or("").to_string();
     // A template with front matter shows its prompt alone, as the approved
@@ -246,6 +276,20 @@ pub(crate) fn step_cell(declared: &Cell, step: &Value, canon: &Canon) -> Cell {
     cell.model = endpoint.get("model").and_then(Value::as_str).map(String::from);
     if let Some(settings) = endpoint.get("settings") {
         cell.settings = Some(settings.clone());
+    }
+    if cell.kind == protocol::canon::DOCUMENT_KIND || cell.kind == protocol::canon::SCRIPT_KIND {
+        let text = |key: &str| step.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+        let artifact = text("artifact");
+        let row = protocol::canon::Step {
+            chain: text("chain"),
+            order: 0,
+            name: text("name"),
+            skill: text("skill"),
+            file: canon.files.get(&artifact).cloned().unwrap_or_default(),
+            artifact,
+            endpoint: endpoint.get("kind").and_then(Value::as_str).unwrap_or("").to_string(),
+        };
+        cell.kind = protocol::canon::kind_of(&row, makes).to_string();
     }
     cell
 }
@@ -359,6 +403,37 @@ fn request_kind(settings: &Settings, cell: &Cell) -> Result<&'static str, String
         EndpointKind::Openai if endpoint.address.contains("openai.com") && !video => "openai-text",
         _ => return Err(format!("This cell cannot run on “{}”: Spumcake-Skills sends requests only to OpenRouter, OpenAI, and fal.", endpoint.name)),
     })
+}
+
+/// A step's endpoint, as `pipeline.py step --endpoint` takes it, for a
+/// cell that ran on Studio's endpoint `runs_as`: the request Skills makes
+/// there, with the model and settings, as a draft's spec would send them.
+/// A cell naming no endpoint, a new one, runs where a new cell of its kind
+/// does: an Image cell on the first image skill's endpoint and model, and
+/// an LLM cell on the first text skill's. `refs` is the step's references,
+/// which make an image an edit on OpenAI.
+pub(crate) fn step_endpoint(settings: &Settings, runs_as: &protocol::RunsAs, refs: Option<&str>) -> Result<String, String> {
+    let mut cell = Cell::text("runs-as", "");
+    cell.kind = runs_as.kind.clone();
+    cell.endpoint = Some(runs_as.endpoint.clone());
+    cell.model = runs_as.model.clone();
+    if runs_as.endpoint.is_empty() && runs_as.kind == protocol::IMAGE_KIND {
+        let skill = settings.image_skill().ok_or("No skill makes images. Add one in Settings, under Skills.")?;
+        let (endpoint, model) = settings.skill_route(skill).ok_or(crate::endpoints::NO_ENDPOINT)?;
+        cell.endpoint = Some(endpoint.id);
+        cell.model = Some(model);
+    } else if runs_as.endpoint.is_empty() && runs_as.kind == protocol::TEXT_KIND {
+        let skill = settings.skills.iter().find(|skill| skill.makes == crate::workspace::Makes::Text).ok_or(crate::endpoints::NO_ENDPOINT)?;
+        let (endpoint, model) = settings.skill_route(skill).ok_or(crate::endpoints::NO_ENDPOINT)?;
+        cell.endpoint = Some(endpoint.id);
+        cell.model = runs_as.model.clone().or(Some(model));
+    }
+    let refs: Vec<Value> = refs.and_then(|refs| serde_json::from_str(refs).ok()).unwrap_or_default();
+    // Only whether it has references decides the request, so each stands
+    // as an empty part.
+    cell.input.extend(refs.iter().map(|_| CellPart::Path { path: String::new(), media_type: String::new(), role: None, field: None }));
+    let kind = request_kind(settings, &cell)?;
+    Ok(json!({ "kind": kind, "model": cell.model, "settings": runs_as.settings.clone().unwrap_or(json!({})) }).to_string())
 }
 
 /// A name for a request, from the cell's prompt.
@@ -991,7 +1066,10 @@ impl PromptPage {
     /// What the card shows of a declared cell.
     pub(crate) fn card(&mut self, folder: &Path, scripts: &Path, setup: &[(String, String)], settings: &Settings, declared: &Cell, at: &ItemRef) -> CardView {
         let shown = match &declared.step {
-            Some(step) => self.step(folder, scripts, setup, step).map(|read| step_cell(declared, &read, &self.canon)),
+            Some(step) => self.step(folder, scripts, setup, step).map(|read| {
+                let makes = step_makes(scripts, &read);
+                step_cell(declared, &read, &self.canon, makes.as_deref())
+            }),
             None => None,
         };
         // A step's cell shows its edit not yet run over the step.
@@ -1183,8 +1261,32 @@ mod tests {
         assert_eq!(spec["references"][1]["role"], "Reference, the cook");
         assert_eq!(spec["setup"]["cell"]["item"], "c1");
         let mut in_work = draft(vec![CellPart::Path { path: String::from("work/board.png"), media_type: String::from("image/png"), role: None, field: None }]);
-        in_work.endpoint = Some(endpoint);
+        in_work.endpoint = Some(endpoint.clone());
         assert!(draft_spec(&settings, &in_work, &at).is_err());
+        // A cell brought into a chain: its step runs where the cell ran, as
+        // the request Skills makes there.
+        let runs_as = protocol::RunsAs { endpoint, model: Some(String::from("openai/gpt-image-2.5-sunburst")), settings: Some(json!({ "seed": 4 })), kind: String::from(protocol::IMAGE_KIND) };
+        let recorded: Value = serde_json::from_str(&step_endpoint(&settings, &runs_as, Some(r#"[{"artifact": "Otis: model sheet"}]"#)).unwrap()).unwrap();
+        assert_eq!(recorded, json!({ "kind": "openrouter-image", "model": "openai/gpt-image-2.5-sunburst", "settings": { "seed": 4 } }));
+        // What a step makes: the agent's is a document, and a step naming no
+        // model and no skill says nothing, whatever project-requests lists.
+        let checkout = std::path::Path::new("/nowhere/spumcake-skills/scripts");
+        assert_eq!(step_makes(checkout, &json!({ "endpoint": r#"{"kind": "agent"}"# })).as_deref(), Some("text"));
+        assert_eq!(step_makes(checkout, &json!({ "endpoint": r#"{"kind": "openrouter-image"}"# })), None);
+        let nowhere = protocol::RunsAs { endpoint: String::from("gone"), ..runs_as.clone() };
+        assert!(step_endpoint(&settings, &nowhere, None).is_err());
+        // A new Image cell names no endpoint: it runs where a new Image cell
+        // does, or says why it can't.
+        let new = protocol::RunsAs { endpoint: String::new(), model: None, settings: None, kind: String::from(protocol::IMAGE_KIND) };
+        match settings.image_skill() {
+            Some(_) => assert!(step_endpoint(&settings, &new, None).unwrap().contains("openrouter-image")),
+            None => assert_eq!(step_endpoint(&settings, &new, None).unwrap_err(), "No skill makes images. Add one in Settings, under Skills."),
+        }
+        // A new LLM cell runs where the text skill does.
+        let text = protocol::RunsAs { endpoint: String::new(), model: None, settings: None, kind: String::from(protocol::TEXT_KIND) };
+        let recorded: Value = serde_json::from_str(&step_endpoint(&settings, &text, None).unwrap()).unwrap();
+        assert_eq!(recorded["kind"], "openrouter-text");
+        assert!(recorded["model"].as_str().is_some_and(|model| !model.is_empty()));
     }
 
     /// Catches a Retime or Upscale cell, which a workspace makes with no
@@ -1374,7 +1476,7 @@ mod tests {
         let declared: Cell = serde_json::from_value(json!({ "id": "c1", "kind": "image", "input": [], "state": "idle", "step": { "chain": "the diner", "step": "keyframe, wiping" } })).unwrap();
         let read = page.step(&folder, &scripts, &[], &step).unwrap();
         let canon = page.canon(&folder, &scripts, &[]);
-        let as_it_stands = step_cell(&declared, &read, &canon);
+        let as_it_stands = step_cell(&declared, &read, &canon, None);
         page.step_drafts.insert(String::from("c1"), (as_it_stands.input.clone(), None));
         assert_eq!(page.step_to_run(&folder, &scripts, &[], &step, "c1").unwrap(), step);
         // An edit: a new asset, in the next alternative step, from the edit.
@@ -1450,7 +1552,7 @@ mod tests {
         assert!(template.starts_with("---\naspect_ratio: \"16:9\"\n"), "the step's template changed: {template}");
         let mut declared = Cell::text("c1", "");
         declared.step = Some(step.clone());
-        let cell = step_cell(&declared, &read, &page.canon);
+        let cell = step_cell(&declared, &read, &page.canon, None);
         let CellPart::Text { text: prompt } = &cell.input[0] else { panic!("no prompt") };
         assert!(prompt.starts_with("The attached image is a generated concept image of a diner") && prompt.ends_with("no time of day."), "the cell's prompt is not the sentence alone: {prompt:?}");
         assert_eq!(cell.settings, None, "the front matter was shown as the request's settings");

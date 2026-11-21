@@ -696,8 +696,8 @@ impl Running {
             AppMessage::SaveIteration { tab, cell, path, source } => declared.take_asks.push_back((tab, cell, path, TakeAsk::SaveIteration { source })),
             AppMessage::IgnoreTake { tab, cell, path } => declared.take_asks.push_back((tab, cell, path, TakeAsk::Ignore)),
             AppMessage::ReadCanon { id, query } => declared.canon_reads.push_back((id, query)),
-            AppMessage::EditStep { id, tab, step, script, refs, order, skill, artifact, endpoint } => {
-                declared.step_edits.push_back((id, tab, step, crate::window::StepFields { script, refs, order, skill, artifact, endpoint }))
+            AppMessage::EditStep { id, tab, step, script, refs, template, order, skill, artifact, endpoint, runs_as } => {
+                declared.step_edits.push_back((id, tab, step, crate::window::StepFields { script, refs, template, order, skill, artifact, endpoint, runs_as }))
             }
             AppMessage::EditElement { id, name, kind, .. } => declared.canon_edits.push_back((id, vec![String::from("element"), name, String::from("--kind"), kind])),
             AppMessage::KeepCanon { id, artifacts, reason, .. } => {

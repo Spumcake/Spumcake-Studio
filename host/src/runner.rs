@@ -1623,6 +1623,13 @@ impl Runner {
         self.begin(folder, env, call, "", SEND_REQUEST, &json!({ "spec": spec }))
     }
 
+    /// One named step made again with `pipeline.py rerun --step`, its plan
+    /// shown first, as the assistant's `rerun_step` is: a script step's cell
+    /// runs its script this way.
+    pub(crate) fn ask_rerun_step(&mut self, folder: &Path, env: ScriptEnv, call: &str, pipeline: &str, step: &protocol::StepRef) -> Begun {
+        self.begin(folder, env, call, "", RERUN_STEP, &json!({ "pipeline": pipeline, "chain": step.chain, "step": step.step }))
+    }
+
     /// The user stopped one caller's command, such as a cell's run. An
     /// approved spend runs on, as `stop` says; anything else is killed.
     pub(crate) fn stop_call(&mut self, call: &str) -> Vec<ToolResult> {

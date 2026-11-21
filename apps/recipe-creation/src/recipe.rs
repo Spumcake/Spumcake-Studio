@@ -18,7 +18,7 @@ use protocol::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How long a change waits before it is written, so a burst of edits is
 /// written once.
@@ -57,14 +57,100 @@ struct Recipe {
     /// cells are the chain's steps, read from `canon.sql` each time it
     /// opens, and it is never written to a file of its own.
     chain: Option<String>,
+    /// A chain's steps as last read, which give a new cell its place.
+    steps: Vec<protocol::canon::Step>,
+    /// A new recipe's chain not recorded yet: the order it takes once its
+    /// first step is recorded.
+    unrecorded: Option<u32>,
 }
 
 /// A canon read waiting for its answer.
 enum Asked {
     Chains,
+    /// The film a new step's artifact is named for.
+    Film,
+    /// Which artifact each file is, for a brought cell's references.
+    Artifacts,
+    /// The steps of the chain an ordinary recipe is becoming, by its tab.
+    Adopt(String),
     /// A chain's steps, and whether `open` asked for it, so a chain that is
     /// gone answers as a missing file does.
     Steps(String, bool),
+}
+
+/// A step asked for in a chain's recipe, before it is recorded: a new cell,
+/// or a cell brought in, whose files in `work/` are filed first, since a
+/// step never names `work/`.
+struct NewStep {
+    tab: String,
+    chain: String,
+    order: u32,
+    name: String,
+    artifact: String,
+    template: Option<String>,
+    /// Its references, in order.
+    refs: Vec<Reference>,
+    /// Where the brought cell ran, so the step runs there too.
+    runs_as: Option<protocol::RunsAs>,
+    /// Skills' own endpoint, for a step Studio's endpoints do not run.
+    endpoint: Option<String>,
+    /// What the cell made, the first put in use as the step's first asset
+    /// once the step is recorded.
+    takes: Vec<String>,
+    /// Its files still being filed, by the `file_resource` id: each file as
+    /// the cell named it.
+    filing: HashMap<String, String>,
+    /// What the cell made has been sent to be filed, after its references.
+    takes_filed: bool,
+    /// A draft cell of an ordinary recipe that becomes this step on its
+    /// first run, and runs once it has.
+    adopt: Option<String>,
+    /// For a step whose chain is not recorded yet, the chain's order: the
+    /// chain is recorded only once the step is, so a step refused leaves no
+    /// empty chain behind, since Skills removes none.
+    new_chain: Option<u32>,
+}
+
+/// A new step's reference: its file, and the canon artifact whose current
+/// file it is, which the step names instead, as steps name canon, so a
+/// change to that artifact outlines what was made from it.
+struct Reference {
+    file: String,
+    artifact: Option<String>,
+    role: Option<String>,
+    field: Option<String>,
+}
+
+/// An ordinary recipe of a project becoming its chain's recipe.
+struct Adoption {
+    chain: String,
+    /// The chain's steps, as read before and made since.
+    steps: Vec<protocol::canon::Step>,
+    /// Whether the chain is recorded; when not, `order` is the one it takes
+    /// once its first step is.
+    recorded: bool,
+    order: u32,
+    /// The cell whose run began it, which runs once it is done.
+    run: String,
+}
+
+/// The chain a recipe's cells all became steps of, when every cell with
+/// something in it is a step of that one chain.
+fn adopted_chain(cells: &[Cell]) -> Option<String> {
+    let mut chain: Option<&str> = None;
+    for cell in cells.iter().filter(|cell| cell.step.is_some() || !blank(cell)) {
+        let of = cell.step.as_ref()?.chain.as_str();
+        if chain.is_some_and(|known| known != of) {
+            return None;
+        }
+        chain = Some(of);
+    }
+    chain.map(str::to_string)
+}
+
+/// A cell with nothing in it to make a step of.
+fn blank(cell: &Cell) -> bool {
+    cell.prompt().trim().is_empty() && cell.output.is_empty() && !cell.input.iter().any(|part| matches!(part, CellPart::Path { .. }))
 }
 
 /// What a save during quit is waiting on.
@@ -99,6 +185,32 @@ pub struct Session {
     /// Canon reads asked of the host, by their id.
     asked: HashMap<String, Asked>,
     next_read: u64,
+    /// The project's film, as last read, or none.
+    film: Option<String>,
+    /// The artifact whose current file each file is, as last read.
+    artifact_files: std::collections::BTreeMap<String, String>,
+    /// Chains recorded once their first step was, by their `edit_chain` id:
+    /// the step, which goes on once both are.
+    adopting: HashMap<String, NewStep>,
+    /// Ordinary recipes of a project becoming their chains', by tab.
+    adoptions: HashMap<String, Adoption>,
+    /// The step to run once its chain's recipe shows it: the chain and the
+    /// step, for the cell whose run began an adoption.
+    run_after: Option<(String, String)>,
+    /// New steps in a chain's recipe not yet recorded, by their `edit_step`
+    /// id, and the files of theirs being filed, by the `file_resource` id.
+    new_steps: HashMap<String, NewStep>,
+    filing: HashMap<String, String>,
+    next_edit: u64,
+    /// The cell a chain's next read shows as active, such as a new step's.
+    select_next: Option<String>,
+    /// What a brought cell made, put in use once the chain's next read
+    /// shows its cell, since the host finds a cell's step among the cells
+    /// declared: the chain, the cell, and the file.
+    uses: Vec<(String, String, String)>,
+    /// The living pipeline's canon.sql and when it last changed, as last
+    /// seen, so a change made elsewhere, such as in Claude Code, is read.
+    canon_seen: Option<(PathBuf, SystemTime)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -146,6 +258,17 @@ impl Session {
             chains: Vec::new(),
             asked: HashMap::new(),
             next_read: 1,
+            film: None,
+            artifact_files: std::collections::BTreeMap::new(),
+            adopting: HashMap::new(),
+            adoptions: HashMap::new(),
+            run_after: None,
+            new_steps: HashMap::new(),
+            filing: HashMap::new(),
+            next_edit: 1,
+            select_next: None,
+            uses: Vec::new(),
+            canon_seen: None,
         }
     }
 
@@ -206,10 +329,22 @@ impl Session {
                 }
                 // The project's chains, each of which opens as a recipe.
                 self.chains.clear();
+                self.film = None;
+                self.canon_seen = self.canon_stamp();
                 self.read_canon(protocol::canon::CHAINS.to_string(), Asked::Chains, &mut out);
+                self.read_canon(protocol::canon::FILMS.to_string(), Asked::Film, &mut out);
+                self.read_canon(protocol::canon::ARTIFACT_FILES.to_string(), Asked::Artifacts, &mut out);
                 out.extend(self.declared());
             }
             HostMessage::CanonRows { id, rows, error } => self.canon_rows(&id, &rows, error.as_deref(), &mut out),
+            HostMessage::StepEdited { id, error } => self.step_edited(&id, error, &mut out),
+            HostMessage::CanonEdited { id, error } => self.chain_recorded(&id, error, &mut out),
+            HostMessage::Filed { id, file, error } => self.filed(&id, file, error, &mut out),
+            HostMessage::TakeUsed { tab, error: Some(error), .. } | HostMessage::TakeIgnored { tab, error: Some(error), .. } if !error.is_empty() => {
+                if let Some(index) = self.recipes.iter().position(|recipe| recipe.id == tab) {
+                    self.refuse(index, &error, &mut out);
+                }
+            }
             HostMessage::Command { id, arg, .. } if id == "open_chain" => {
                 if let Some(chain) = arg.as_ref().and_then(|arg| arg.get("value").or(Some(arg))).and_then(serde_json::Value::as_str) {
                     let query = protocol::canon::chain_steps(chain);
@@ -289,10 +424,40 @@ impl Session {
     /// The loop's wake with no message: writes what is due inside a project,
     /// and sends what that changed, such as a tab's new name.
     pub fn tick(&mut self) -> Vec<AppMessage> {
+        let mut out = Vec::new();
+        self.check_canon(&mut out);
         if self.project.is_some() && self.write_due(Instant::now()) {
-            return self.declared();
+            out.extend(self.declared());
         }
-        Vec::new()
+        out
+    }
+
+    /// The living pipeline's canon.sql and when it last changed, or none
+    /// when the project has none yet.
+    fn canon_stamp(&self) -> Option<(PathBuf, SystemTime)> {
+        let project = self.project.as_ref()?;
+        let file = project.join("pipeline").join(self.living_pipeline()?).join("canon.sql");
+        let at = std::fs::metadata(&file).and_then(|metadata| metadata.modified()).ok()?;
+        Some((file, at))
+    }
+
+    /// When canon.sql changed since last seen, by Studio or elsewhere, the
+    /// chains and every open chain are read again, each in place.
+    fn check_canon(&mut self, out: &mut Vec<AppMessage>) {
+        let stamp = self.canon_stamp();
+        if stamp == self.canon_seen {
+            return;
+        }
+        self.canon_seen = stamp;
+        if self.canon_seen.is_none() {
+            return;
+        }
+        self.read_canon(protocol::canon::CHAINS.to_string(), Asked::Chains, out);
+        self.read_canon(protocol::canon::ARTIFACT_FILES.to_string(), Asked::Artifacts, out);
+        let open: Vec<String> = self.recipes.iter().filter_map(|recipe| recipe.chain.clone()).collect();
+        for chain in open {
+            self.read_canon(protocol::canon::chain_steps(&chain), Asked::Steps(chain, false), out);
+        }
     }
 
     /// Inside a project, writes every recipe not yet written, as when the
@@ -387,6 +552,10 @@ impl Session {
             self.activate(tab);
         }
         match id {
+            // In a project with a pipeline, a new recipe is a new chain of
+            // it; a folder with none has nowhere to start one, so its new
+            // recipe is a draft, as outside a project.
+            "new_recipe" if self.living_pipeline().is_some() => self.start_chain(out),
             "new_recipe" => {
                 self.push_recipe(None);
                 out.push(AppMessage::Contents {
@@ -433,6 +602,12 @@ impl Session {
             "undo" => self.undo(out),
             "redo" => self.redo(out),
             "close_tab" => self.close_tab(tab, out),
+            // A notice's close mark.
+            "notice_close" => {
+                if let Some(recipe) = self.recipes.get(self.active) {
+                    out.push(notices(&recipe.id, None));
+                }
+            }
             "select_tab" => {
                 if let Some(tab) = tab {
                     self.activate(tab);
@@ -465,6 +640,8 @@ impl Session {
             unwritten_since: None,
             write_failed: None,
             chain: None,
+            steps: Vec::new(),
+            unrecorded: None,
         });
         self.active = self.recipes.len() - 1;
         self.active
@@ -493,6 +670,14 @@ impl Session {
                 self.chains = protocol::canon::chains_of(rows);
                 out.extend(self.declared());
             }
+            Asked::Film => self.film = protocol::canon::film_of(rows),
+            Asked::Artifacts => self.artifact_files = protocol::canon::artifacts_by_file(rows),
+            Asked::Adopt(tab) => {
+                if let Some(adoption) = self.adoptions.get_mut(&tab) {
+                    adoption.steps = protocol::canon::steps_of(rows);
+                }
+                self.next_adoption(&tab, out);
+            }
             Asked::Steps(chain, opened) => {
                 let steps = protocol::canon::steps_of(rows);
                 if steps.is_empty() && opened {
@@ -508,9 +693,15 @@ impl Session {
     /// in the living pipeline.
     fn chain_file(&self, chain: &str) -> Option<PathBuf> {
         let project = self.project.as_ref()?;
+        Some(project.join(protocol::canon::chain_path(&self.living_pipeline()?, chain)))
+    }
+
+    /// The project's living pipeline, the highest-numbered folder in
+    /// `pipeline/`.
+    fn living_pipeline(&self) -> Option<String> {
+        let project = self.project.as_ref()?;
         let names: Vec<String> = std::fs::read_dir(project.join("pipeline")).ok()?.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
-        let pipeline = protocol::canon::living_pipeline(names.iter().map(String::as_str))?;
-        Some(project.join(protocol::canon::chain_path(&pipeline, chain)))
+        protocol::canon::living_pipeline(names.iter().map(String::as_str))
     }
 
     /// Shows a chain as its recipe: one cell per order, each the step at its
@@ -523,7 +714,9 @@ impl Session {
                 let place = assets.first()?;
                 let mut cell = Cell::text(format!("{}/{}", place.chain, place.order), "");
                 cell.input.clear();
-                cell.kind = protocol::canon::kind_of(place).to_string();
+                // What the step makes, as far as canon.sql says; the host, which
+                // finds Skills, refines it from the skill when it draws the cell.
+                cell.kind = protocol::canon::kind_of(place, None).to_string();
                 cell.step = Some(protocol::StepRef { chain: place.chain.clone(), step: place.name.clone() });
                 Some(cell)
             })
@@ -539,17 +732,537 @@ impl Session {
             }
         };
         let path = self.chain_file(chain);
+        let next = self.select_next.take();
         let recipe = &mut self.recipes[index];
         recipe.path = path;
         recipe.label = title;
-        recipe.selected = cells.first().map(|cell| cell.id.clone());
+        // A new step's cell is shown active; a chain read again in place
+        // keeps the active cell while it is still there.
+        let shown = |id: &String| cells.iter().any(|cell| &cell.id == id);
+        recipe.selected = next.filter(shown).or_else(|| recipe.selected.clone().filter(shown)).or_else(|| cells.first().map(|cell| cell.id.clone()));
         recipe.cells = cells;
+        recipe.steps = steps.to_vec();
+        let tab = recipe.id.clone();
         recipe.undo.clear();
         recipe.redo.clear();
         recipe.dirty = false;
         self.active = index;
         self.emit_cells(out);
         out.extend(self.declared());
+        // The cell whose run began an adoption runs, now it is its step's.
+        if let Some((_, name)) = self.run_after.clone().filter(|(of, _)| of == chain) {
+            if let Some(cell) = self.recipes[index].cells.iter().find(|cell| cell.step.as_ref().is_some_and(|step| step.step == name)) {
+                out.push(AppMessage::RunCell { tab: tab.clone(), cell: cell.id.clone(), content: None, at: None });
+                self.run_after = None;
+            }
+        }
+        // What a brought cell made goes in use now that its cell is shown.
+        let shown: Vec<String> = self.recipes[index].cells.iter().map(|cell| cell.id.clone()).collect();
+        let pipeline = self.living_pipeline();
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.uses).into_iter().partition(|(of, cell, _)| of == chain && shown.contains(cell));
+        self.uses = waiting;
+        if let Some(pipeline) = pipeline {
+            for (_, cell, take) in ready {
+                let at = protocol::ItemRef { path: protocol::canon::chain_path(&pipeline, chain), item: Some(cell) };
+                out.push(AppMessage::UseTake { tab: tab.clone(), cell: at, path: take });
+            }
+        }
+    }
+
+    /// New recipe in a project: a new chain of the living pipeline, named as
+    /// a new recipe is, free among the chains, the open tabs, and the
+    /// project's `.smx` files, after the last chain. It opens at once as a
+    /// recipe of no cells, and the chain is recorded with `edit_chain` only
+    /// when its first step is, so one closed empty leaves nothing in canon.
+    fn start_chain(&mut self, out: &mut Vec<AppMessage>) {
+        let name = protocol::free_name(&protocol::untitled(WORD), |candidate| {
+            self.chains.iter().any(|chain| chain.name == candidate)
+                || self.recipes.iter().any(|recipe| recipe.label == candidate || recipe.chain.as_deref() == Some(candidate))
+                || self.project.as_ref().is_some_and(|folder| folder.join(format!("{candidate}.smx")).exists())
+        });
+        let order = self.next_chain_order();
+        let index = self.push_recipe(None);
+        let recipe = &mut self.recipes[index];
+        recipe.label = name.clone();
+        recipe.chain = Some(name);
+        recipe.cells.clear();
+        recipe.selected = None;
+        recipe.unrecorded = Some(order);
+        out.push(AppMessage::Contents { tab: recipe.id.clone(), kind: ContentsKind::Cells });
+        self.emit_cells(out);
+        out.extend(self.declared());
+    }
+
+    /// The order a chain not yet recorded takes: after the last chain, and
+    /// after any other waiting for its first step.
+    fn next_chain_order(&self) -> u32 {
+        let waiting = self.recipes.iter().filter(|recipe| recipe.unrecorded.is_some()).count() + self.adoptions.values().filter(|adoption| !adoption.recorded).count();
+        self.chains.iter().map(|chain| chain.order).max().unwrap_or(0) + 1 + waiting as u32
+    }
+
+    /// The host's answer to a chain recorded once its first step was: the
+    /// step goes on as recorded; a chain refused is said.
+    fn chain_recorded(&mut self, id: &str, error: Option<String>, out: &mut Vec<AppMessage>) {
+        let Some(step) = self.adopting.remove(id) else {
+            return;
+        };
+        let Some(index) = self.recipes.iter().position(|recipe| recipe.id == step.tab) else { return };
+        if let Some(error) = error.filter(|error| !error.is_empty()) {
+            self.adoptions.remove(&step.tab);
+            self.refuse(index, &error, out);
+            return;
+        }
+        self.read_canon(protocol::canon::CHAINS.to_string(), Asked::Chains, out);
+        // A new recipe's chain, recorded, is kept as its tab from now on.
+        let path = self.chain_file(&step.chain);
+        for recipe in self.recipes.iter_mut().filter(|recipe| recipe.chain.as_deref() == Some(step.chain.as_str()) && recipe.unrecorded.is_some()) {
+            recipe.unrecorded = None;
+            recipe.path = path.clone();
+        }
+        if let Some(adoption) = self.adoptions.get_mut(&step.tab) {
+            adoption.recorded = true;
+        }
+        self.step_recorded(index, step, out);
+    }
+
+    /// A draft cell's first run in an ordinary recipe of a project: the whole
+    /// recipe becomes its chain's, each of its cells in order a step of it,
+    /// one after another, and then the cell asked for runs. The chain is the
+    /// one its cells already name, or one named after the recipe, free among
+    /// the chains, chosen once: "Otis" becomes "Otis 2", and renaming the
+    /// recipe later moves nothing.
+    fn adopt(&mut self, tab: String, run: String, out: &mut Vec<AppMessage>) {
+        if self.adoptions.contains_key(&tab) {
+            return;
+        }
+        let Some(recipe) = self.recipes.iter().find(|recipe| recipe.id == tab) else { return };
+        let chosen = recipe.cells.iter().find_map(|cell| cell.step.as_ref().map(|step| step.chain.clone()));
+        let chain = chosen.unwrap_or_else(|| {
+            protocol::free_name(&recipe.label, |candidate| {
+                self.chains.iter().any(|chain| chain.name == candidate) || self.recipes.iter().any(|other| other.chain.as_deref() == Some(candidate))
+            })
+        });
+        let recorded = self.chains.iter().any(|known| known.name == chain);
+        let order = if recorded { 0 } else { self.next_chain_order() };
+        self.adoptions.insert(tab.clone(), Adoption { chain: chain.clone(), steps: Vec::new(), recorded, order, run });
+        if recorded {
+            let query = protocol::canon::chain_steps(&chain);
+            self.read_canon(query, Asked::Adopt(tab), out);
+        } else {
+            self.next_adoption(&tab, out);
+        }
+    }
+
+    /// The next of a recipe's draft cells, in order, made a step; once none
+    /// is left, the recipe opens as its chain's, and the cell asked for runs.
+    fn next_adoption(&mut self, tab: &str, out: &mut Vec<AppMessage>) {
+        let Some(index) = self.recipes.iter().position(|recipe| recipe.id == tab) else {
+            self.adoptions.remove(tab);
+            return;
+        };
+        let Some(adoption) = self.adoptions.get(tab) else { return };
+        let next = self.recipes[index].cells.iter().find(|cell| cell.step.is_none() && !blank(cell)).cloned();
+        if let Some(cell) = next {
+            let word = format!("Untitled {}", step_word(&cell.kind));
+            let (chain, steps, new_chain) = (adoption.chain.clone(), adoption.steps.clone(), (!adoption.recorded).then_some(adoption.order));
+            let Some(mut step) = self.new_step_in(tab, chain, &steps, &word) else {
+                self.adoptions.remove(tab);
+                return;
+            };
+            step.adopt = Some(cell.id.clone());
+            step.new_chain = new_chain;
+            self.bring_step(step, cell, out);
+            return;
+        }
+        let Some(adoption) = self.adoptions.remove(tab) else { return };
+        // Every cell is a step: the recipe is its chain's from now on. Its
+        // file is written once more, as its steps, so opened again it opens
+        // as the chain's recipe and is never adopted twice.
+        if let Some(file) = self.recipes[index].path.clone().filter(|file| protocol::canon::chain_of_path(&file.to_string_lossy()).is_none()) {
+            let recipe = &self.recipes[index];
+            let _ = write_recipe(&file, &recipe.cells, recipe.selected.as_deref());
+        }
+        let ran = self.recipes[index].cells.iter().find(|cell| cell.id == adoption.run).and_then(|cell| cell.step.clone());
+        let path = self.chain_file(&adoption.chain);
+        let recipe = &mut self.recipes[index];
+        recipe.chain = Some(adoption.chain.clone());
+        recipe.path = path;
+        recipe.dirty = false;
+        recipe.undo.clear();
+        recipe.redo.clear();
+        self.run_after = ran.map(|step| (adoption.chain.clone(), step.step));
+        self.read_canon(protocol::canon::chain_steps(&adoption.chain), Asked::Steps(adoption.chain, false), out);
+    }
+
+    /// A draft cell made a step: it holds the step alone from now on, and
+    /// what it made is put in use.
+    fn adopted(&mut self, index: usize, cell: &str, step: &NewStep, out: &mut Vec<AppMessage>) {
+        let at = self.recipes[index].path.as_ref().map(|path| self.relative(&path.display().to_string())).unwrap_or_default();
+        let recipe = &mut self.recipes[index];
+        let Some(found) = recipe.cells.iter_mut().find(|known| known.id == cell) else {
+            return;
+        };
+        found.step = Some(protocol::StepRef { chain: step.chain.clone(), step: step.name.clone() });
+        found.input.clear();
+        found.output.clear();
+        found.versions.clear();
+        found.current = None;
+        found.endpoint = None;
+        found.model = None;
+        found.effort = None;
+        found.settings = None;
+        found.error = None;
+        found.state = CellState::Idle;
+        recipe.runs.remove(cell);
+        recipe.touched();
+        let tab = recipe.id.clone();
+        self.emit_tab(&tab, out);
+        if let Some(take) = step.takes.first() {
+            out.push(AppMessage::UseTake { tab, cell: protocol::ItemRef { path: at, item: Some(cell.to_string()) }, path: take.clone() });
+        }
+    }
+
+    /// A step recorded, with its chain: an adopted cell holds it and the
+    /// recipe's next cell follows; a chain's recipe reads its chain again
+    /// and shows the new cell, putting what it made in use.
+    fn step_recorded(&mut self, index: usize, step: NewStep, out: &mut Vec<AppMessage>) {
+        if let Some(cell) = step.adopt.clone() {
+            self.adopted(index, &cell, &step, out);
+            let tab = step.tab.clone();
+            if let Some(adoption) = self.adoptions.get_mut(&tab) {
+                adoption.steps.push(protocol::canon::Step {
+                    chain: step.chain.clone(),
+                    order: step.order,
+                    name: step.name.clone(),
+                    skill: String::new(),
+                    artifact: step.artifact.clone(),
+                    endpoint: String::new(),
+                    file: String::new(),
+                });
+            }
+            self.next_adoption(&tab, out);
+            return;
+        }
+        let cell = format!("{}/{}", step.chain, step.order);
+        if let Some(take) = step.takes.first() {
+            self.uses.push((step.chain.clone(), cell.clone(), take.clone()));
+        }
+        self.select_next = Some(cell);
+        self.read_canon(protocol::canon::chain_steps(&step.chain), Asked::Steps(step.chain, false), out);
+    }
+
+    /// Whether the recipe at `index` is a chain's.
+    fn in_chain(&self, index: usize) -> bool {
+        self.recipes.get(index).is_some_and(|recipe| recipe.chain.is_some())
+    }
+
+    /// The index of the tab `tab` when it is a chain's recipe.
+    fn chain_index(&self, tab: &str) -> Option<usize> {
+        self.recipes.iter().position(|recipe| recipe.id == tab && recipe.chain.is_some())
+    }
+
+    /// A new cell in a chain's recipe: a new step at the chain's end, named
+    /// as a new item is, "Untitled <kind>", recorded with `edit_step` on the
+    /// user's yes on the runner's card. The cell shows once the step is
+    /// recorded and the chain read again.
+    fn add_step(&mut self, out: &mut Vec<AppMessage>) {
+        let word = format!("Untitled {}", step_word(&self.adding));
+        let Some(mut step) = self.new_step(self.active, &word) else {
+            return;
+        };
+        // A new Image cell runs where a new Image cell does, which the host
+        // knows, so it reads Image and can run at once.
+        if self.adding == IMAGE_KIND {
+            step.runs_as = Some(protocol::RunsAs { endpoint: String::new(), model: None, settings: None, kind: IMAGE_KIND.to_string() });
+        } else {
+            // A written document is the agent's, as Last order records its
+            // beat sheet and style guide, so Claude Code can make it too.
+            step.endpoint = Some(String::from(AGENT_ENDPOINT));
+        }
+        let id = self.next_step_id();
+        self.new_steps.insert(id.clone(), step);
+        self.ask_step(&id, out);
+    }
+
+    /// A cell from the conversation or another recipe brought into a
+    /// chain's recipe: the cell gains canonical identity as a new step at
+    /// the chain's end, holding its prompt and references, and what it made
+    /// becomes the step's first asset, as the data model guide has it. Its
+    /// files in `work/`, which a step never names, are filed with
+    /// `request.py resource` first. A reference to a published artifact's
+    /// file names the artifact, and the step runs where the cell ran,
+    /// `runs_as`, which the host records as Skills' request.
+    fn bring(&mut self, index: usize, cell: Cell, out: &mut Vec<AppMessage>) {
+        let word = format!("Untitled {}", step_word(&cell.kind));
+        let Some(step) = self.new_step(index, &word) else {
+            return;
+        };
+        self.bring_step(step, cell, out);
+    }
+
+    /// A new step made from `cell`: its prompt, references, where it ran,
+    /// and what it made, its files filed before the step is asked for.
+    fn bring_step(&mut self, mut step: NewStep, cell: Cell, out: &mut Vec<AppMessage>) {
+        let prompt: Vec<&str> = cell.input.iter().filter_map(|part| match part {
+            CellPart::Text { text } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        let prompt = prompt.join("\n");
+        step.template = (!prompt.trim().is_empty()).then_some(prompt);
+        step.refs = cell.input.iter().filter_map(|part| match part {
+            CellPart::Path { path, role, field, .. } => {
+                let file = self.relative(path);
+                let artifact = self.artifact_files.get(&file).cloned();
+                Some(Reference { file, artifact, role: role.clone(), field: field.clone() })
+            }
+            _ => None,
+        }).collect();
+        // Where it ran, or, never run, where a new cell of its kind runs,
+        // which the host knows.
+        step.runs_as = match cell.endpoint.clone() {
+            Some(endpoint) => Some(protocol::RunsAs { endpoint, model: cell.model.clone(), settings: cell.settings.clone(), kind: cell.kind.clone() }),
+            // A note runs nowhere; any other cell never run runs where a new
+            // cell of its kind does, or is refused by the host when no such
+            // place is known, so no step is recorded that cannot run.
+            None if cell.kind == MARKDOWN_KIND => None,
+            None => Some(protocol::RunsAs { endpoint: String::new(), model: cell.model.clone(), settings: cell.settings.clone(), kind: cell.kind.clone() }),
+        };
+        // A Markdown cell is a written document, the agent's, as a new
+        // document step is.
+        if cell.kind == MARKDOWN_KIND {
+            step.endpoint = Some(String::from(AGENT_ENDPOINT));
+        }
+        step.takes = cell.output.iter().filter_map(|part| match part {
+            CellPart::Path { path, .. } => Some(self.relative(path)),
+            _ => None,
+        }).collect();
+        let id = self.next_step_id();
+        self.new_steps.insert(id.clone(), step);
+        // Its references first, so what it made is filed from them.
+        let mut files: Vec<String> = self.new_steps[&id].refs.iter().map(|reference| reference.file.clone()).filter(|file| file.starts_with("work/")).collect();
+        files.sort();
+        files.dedup();
+        self.file(&id, files, Vec::new(), out);
+        self.next_filing(&id, out);
+    }
+
+    /// Files each of `files` for the new step `id` with `file_resource`,
+    /// `--from` each of `from`.
+    fn file(&mut self, id: &str, files: Vec<String>, from: Vec<String>, out: &mut Vec<AppMessage>) {
+        for file in files {
+            let filing = format!("file-{}", self.next_edit);
+            self.next_edit += 1;
+            let Some(step) = self.new_steps.get_mut(id) else {
+                return;
+            };
+            step.filing.insert(filing.clone(), file.clone());
+            self.filing.insert(filing.clone(), id.to_string());
+            out.push(AppMessage::FileResource { tab: step.tab.clone(), path: file, from: from.clone(), id: Some(filing) });
+        }
+    }
+
+    /// What a brought cell's step does once nothing of it is being filed:
+    /// with its references filed, it files what the cell made in `work/`,
+    /// `--from` the files its references name, as Skills' check of a take
+    /// asks; with that filed too, it asks for the step.
+    fn next_filing(&mut self, id: &str, out: &mut Vec<AppMessage>) {
+        let Some(step) = self.new_steps.get_mut(id) else {
+            return;
+        };
+        if !step.filing.is_empty() {
+            return;
+        }
+        if !step.takes_filed {
+            step.takes_filed = true;
+            let mut takes: Vec<String> = step.takes.iter().filter(|file| file.starts_with("work/")).cloned().collect();
+            takes.sort();
+            takes.dedup();
+            if !takes.is_empty() {
+                let from: Vec<String> = step.refs.iter().map(|reference| reference.file.clone()).collect();
+                self.file(id, takes, from, out);
+                return;
+            }
+        }
+        self.ask_step(id, out);
+    }
+
+    /// A new step's place and name in the chain's recipe at `index`: the
+    /// chain's end, since Skills numbers places one after another and a
+    /// cell between two others would move every step after it; and `word`,
+    /// numbered when taken, free among the chain's steps and those asked
+    /// for. It makes the artifact "<film>: <step>".
+    fn new_step(&self, index: usize, word: &str) -> Option<NewStep> {
+        let recipe = self.recipes.get(index)?;
+        let mut step = self.new_step_in(&recipe.id, recipe.chain.clone()?, &recipe.steps, word)?;
+        step.new_chain = recipe.unrecorded;
+        Some(step)
+    }
+
+    /// A new step at the end of `chain`, whose steps are `steps`, asked from
+    /// the tab `tab`.
+    fn new_step_in(&self, tab: &str, chain: String, steps: &[protocol::canon::Step], word: &str) -> Option<NewStep> {
+        let asked: Vec<&NewStep> = self.new_steps.values().filter(|step| step.chain == chain).collect();
+        let order = steps.iter().map(|step| step.order).chain(asked.iter().map(|step| step.order)).max().unwrap_or(0) + 1;
+        let name = protocol::free_name(word, |candidate| steps.iter().any(|step| step.name == candidate) || asked.iter().any(|step| step.name == candidate));
+        let film = self.film.clone().or_else(|| self.project.as_ref().and_then(|folder| folder.file_name()).map(|name| name.to_string_lossy().into_owned()))?;
+        Some(NewStep {
+            tab: tab.to_string(),
+            chain,
+            order,
+            artifact: format!("{film}: {name}"),
+            name,
+            template: None,
+            refs: Vec::new(),
+            runs_as: None,
+            endpoint: None,
+            takes: Vec::new(),
+            filing: HashMap::new(),
+            takes_filed: false,
+            adopt: None,
+            new_chain: None,
+        })
+    }
+
+    fn next_step_id(&mut self) -> String {
+        let id = format!("step-{}", self.next_edit);
+        self.next_edit += 1;
+        id
+    }
+
+    /// A path as the project names it: relative to the project's folder.
+    fn relative(&self, path: &str) -> String {
+        match &self.project {
+            Some(folder) => Path::new(path).strip_prefix(folder).map(|inside| inside.display().to_string()).unwrap_or_else(|_| path.to_string()),
+            None => path.to_string(),
+        }
+    }
+
+    /// Asks the host to record the new step `id`.
+    fn ask_step(&self, id: &str, out: &mut Vec<AppMessage>) {
+        let Some(step) = self.new_steps.get(id) else {
+            return;
+        };
+        let refs = (!step.refs.is_empty()).then(|| {
+            let refs: Vec<serde_json::Value> = step.refs.iter().map(|each| {
+                let mut reference = match &each.artifact {
+                    Some(artifact) => serde_json::json!({ "artifact": artifact }),
+                    None => serde_json::json!({ "file": each.file }),
+                };
+                if let Some(role) = &each.role {
+                    reference["role"] = serde_json::json!(role);
+                }
+                if let Some(field) = &each.field {
+                    reference["field"] = serde_json::json!(field);
+                }
+                reference
+            }).collect();
+            serde_json::Value::Array(refs).to_string()
+        });
+        out.push(AppMessage::EditStep {
+            id: id.to_string(),
+            tab: step.tab.clone(),
+            step: protocol::StepRef { chain: step.chain.clone(), step: step.name.clone() },
+            script: None,
+            refs,
+            template: step.template.clone(),
+            order: Some(step.order),
+            skill: None,
+            artifact: Some(step.artifact.clone()),
+            endpoint: step.endpoint.clone(),
+            runs_as: step.runs_as.clone(),
+        });
+    }
+
+    /// The host's answer to filing one of a brought cell's files: the cell
+    /// names it where it was filed, and once every file is, its step is
+    /// asked for. A file that could not be filed stops it, and says why.
+    fn filed(&mut self, id: &str, file: String, error: Option<String>, out: &mut Vec<AppMessage>) {
+        let Some(step_id) = self.filing.remove(id) else {
+            return;
+        };
+        let Some(step) = self.new_steps.get_mut(&step_id) else {
+            return;
+        };
+        let Some(was) = step.filing.remove(id) else {
+            return;
+        };
+        if let Some(error) = error.filter(|error| !error.is_empty()) {
+            let tab = step.tab.clone();
+            self.new_steps.remove(&step_id);
+            if let Some(index) = self.recipes.iter().position(|recipe| recipe.id == tab) {
+                self.refuse(index, &error, out);
+            }
+            return;
+        }
+        for reference in &mut step.refs {
+            if reference.file == was {
+                reference.file = file.clone();
+            }
+        }
+        for take in &mut step.takes {
+            if *take == was {
+                *take = file.clone();
+            }
+        }
+        self.next_filing(&step_id, out);
+    }
+
+    /// The host's answer to a new step: recorded, so the chain is read again
+    /// and shows it active, and what a brought cell made is put in use as
+    /// its first asset; or refused, the user's no included, and said.
+    fn step_edited(&mut self, id: &str, error: Option<String>, out: &mut Vec<AppMessage>) {
+        let Some(step) = self.new_steps.remove(id) else {
+            return;
+        };
+        let Some(index) = self.recipes.iter().position(|recipe| recipe.id == step.tab) else {
+            return;
+        };
+        if let Some(error) = error.filter(|error| !error.is_empty()) {
+            // An adoption stops at a step refused; the cells made steps so
+            // far stay steps, and the next run goes on from there. Its notice
+            // names the cell that blocks it, whichever cell was run, so the
+            // user knows what to change.
+            if self.adoptions.remove(&step.tab).is_some()
+                && let Some(number) = step.adopt.as_ref().and_then(|cell| self.recipes[index].cells.iter().position(|known| &known.id == cell))
+            {
+                self.refuse_with(index, &blocks_adoption(number + 1), &error, out);
+                return;
+            }
+            self.refuse(index, &error, out);
+            return;
+        }
+        // A chain not recorded yet is recorded now that its first step is.
+        if let Some(order) = step.new_chain {
+            let ask = format!("chain-{}", self.next_edit);
+            self.next_edit += 1;
+            out.push(AppMessage::EditChain { id: ask.clone(), tab: step.tab.clone(), chain: step.chain.clone(), order });
+            self.adopting.insert(ask, step);
+            return;
+        }
+        self.step_recorded(index, step, out);
+    }
+
+    /// Says why a change to the recipe at `index` was not made, on a notice
+    /// in the working area's bottom left, which can be closed.
+    fn refuse(&self, index: usize, reason: &str, out: &mut Vec<AppMessage>) {
+        self.refuse_with(index, reason, "", out);
+    }
+
+    /// A refusal's notice, with a line of detail under it.
+    fn refuse_with(&self, index: usize, reason: &str, detail: &str, out: &mut Vec<AppMessage>) {
+        let Some(recipe) = self.recipes.get(index) else {
+            return;
+        };
+        let notice = protocol::Notice {
+            id: String::from("chain"),
+            text: reason.to_string(),
+            detail: detail.to_string(),
+            progress: None,
+            state: protocol::NoticeState::Failed,
+            actions: Vec::new(),
+            close: Some(Action::new("notice_close")),
+        };
+        out.push(notices(&recipe.id, Some(notice)));
     }
 
     /// The first free name of `name`'s: free among the open tabs, other than
@@ -586,6 +1299,10 @@ impl Session {
     /// An empty cell above (`after` 0) or below (`after` 1) the active cell,
     /// which becomes active.
     fn add_near(&mut self, after: usize, out: &mut Vec<AppMessage>) {
+        if self.in_chain(self.active) {
+            self.add_step(out);
+            return;
+        }
         let cell = self.empty_cell();
         let Some(recipe) = self.recipes.get_mut(self.active) else {
             return;
@@ -594,7 +1311,7 @@ impl Session {
         let at = recipe.active_index().map_or(recipe.cells.len(), |index| index + after);
         recipe.selected = Some(cell.id.clone());
         recipe.cells.insert(at.min(recipe.cells.len()), cell);
-        recipe.dirty = true;
+        recipe.touched();
         self.emit_cells(out);
     }
 
@@ -613,6 +1330,13 @@ impl Session {
         let Some(source) = self.clipboard.clone() else {
             return;
         };
+        if self.in_chain(self.active) {
+            match source.step {
+                None => self.bring(self.active, source, out),
+                Some(_) => self.refuse(self.active, STEP_NOT_COPIED, out),
+            }
+            return;
+        }
         let Some(recipe) = self.recipes.get_mut(self.active) else {
             return;
         };
@@ -627,7 +1351,7 @@ impl Session {
         let at = recipe.active_index().map_or(recipe.cells.len(), |index| index + 1);
         recipe.selected = Some(cell.id.clone());
         recipe.cells.insert(at.min(recipe.cells.len()), cell);
-        recipe.dirty = true;
+        recipe.touched();
         self.emit_cells(out);
     }
 
@@ -644,15 +1368,21 @@ impl Session {
         if index >= recipe.cells[position].versions.len() {
             return;
         }
-        recipe.snapshot();
+        if recipe.chain.is_none() {
+            recipe.snapshot();
+        }
         recipe.cells[position].show_version(index);
         recipe.selected = Some(id.to_string());
-        recipe.dirty = true;
+        recipe.touched();
         let tab = tab.to_string();
         self.emit_tab(&tab, out);
     }
 
     fn move_cell(&mut self, tab: &str, id: &str, to: usize, out: &mut Vec<AppMessage>) {
+        if let Some(index) = self.chain_index(tab) {
+            self.refuse(index, NOT_MOVED, out);
+            return;
+        }
         let Some(recipe) = self.recipe_mut(tab) else {
             return;
         };
@@ -667,7 +1397,7 @@ impl Session {
         let cell = recipe.cells.remove(from);
         recipe.cells.insert(to, cell);
         recipe.selected = Some(id.to_string());
-        recipe.dirty = true;
+        recipe.touched();
         let tab = tab.to_string();
         self.emit_tab(&tab, out);
     }
@@ -675,6 +1405,10 @@ impl Session {
     fn delete(&mut self, tab: &str, id: &str, out: &mut Vec<AppMessage>) {
         if let Some(index) = self.recipes.iter().position(|recipe| recipe.id == tab) {
             self.active = index;
+        }
+        if self.in_chain(self.active) {
+            self.refuse(self.active, NOT_DELETED, out);
+            return;
         }
         let Some(recipe) = self.recipes.get_mut(self.active) else {
             return;
@@ -703,6 +1437,10 @@ impl Session {
     }
 
     fn delete_cell(&mut self, out: &mut Vec<AppMessage>) {
+        if self.in_chain(self.active) {
+            self.refuse(self.active, NOT_DELETED, out);
+            return;
+        }
         let Some(recipe) = self.recipes.get_mut(self.active) else {
             return;
         };
@@ -714,7 +1452,7 @@ impl Session {
         };
         recipe.snapshot();
         recipe.cells.remove(index);
-        recipe.dirty = true;
+        recipe.touched();
         // There is always one active cell: the last one deleted leaves an
         // empty one.
         if recipe.cells.is_empty() {
@@ -735,11 +1473,15 @@ impl Session {
         if !known || same {
             return;
         }
-        recipe.snapshot();
+        // A step's cell is saved into its step by the host, so a chain's
+        // recipe keeps no undo of its own.
+        if recipe.chain.is_none() {
+            recipe.snapshot();
+        }
         if let Some(cell) = recipe.cells.iter_mut().find(|cell| cell.id == id) {
             cell.input = input;
         }
-        recipe.dirty = true;
+        recipe.touched();
         let tab = tab.to_string();
         self.emit_tab(&tab, out);
     }
@@ -770,7 +1512,7 @@ impl Session {
                 settings: run.settings,
                 used: run.used,
             });
-            recipe.dirty = true;
+            recipe.touched();
             return;
         };
         if cell.kind == MARKDOWN_KIND {
@@ -793,7 +1535,7 @@ impl Session {
             cell.versions = runs.clone();
             cell.current = Some(cell.versions.len() - 1);
             cell.agree();
-            recipe.dirty = true;
+            recipe.touched();
         }
         let tab = tab.to_string();
         self.emit_tab(&tab, out);
@@ -802,6 +1544,17 @@ impl Session {
     /// A dragged cell, or, with none, an empty one of the dropdown's kind,
     /// as Shift+Enter at the last cell asks for.
     fn insert(&mut self, tab: &str, index: usize, cell: Option<Cell>, out: &mut Vec<AppMessage>) {
+        // In a chain's recipe a new cell, or one brought in from elsewhere,
+        // is a new step at the chain's end; a step's cell is never copied.
+        if let Some(chain) = self.chain_index(tab) {
+            self.active = chain;
+            match cell {
+                None => self.add_step(out),
+                Some(cell) if cell.step.is_none() => self.bring(chain, cell, out),
+                Some(_) => self.refuse(chain, STEP_NOT_COPIED, out),
+            }
+            return;
+        }
         let cell = cell.unwrap_or_else(|| self.empty_cell());
         let Some(recipe) = self.recipe_mut(tab) else {
             return;
@@ -814,7 +1567,7 @@ impl Session {
         let index = index.min(recipe.cells.len());
         recipe.selected = Some(cell.id.clone());
         recipe.cells.insert(index, cell);
-        recipe.dirty = true;
+        recipe.touched();
         let tab = tab.to_string();
         self.emit_tab(&tab, out);
     }
@@ -841,9 +1594,22 @@ impl Session {
         let Some(cell) = recipe.cells.iter().find(|cell| cell.id == id) else {
             return;
         };
-        let runs = cell.kind == MARKDOWN_KIND
-            || ((cell.kind == TEXT_KIND || cell.kind == IMAGE_KIND) && !cell.prompt().trim().is_empty());
+        // A step's cell runs as its step, through request.py, whatever it
+        // holds. In a chain's recipe nothing else runs: a cell there that is
+        // no step would go straight to its endpoint, outside the record.
+        let runs = cell.step.is_some()
+            || (recipe.chain.is_none()
+                && (cell.kind == MARKDOWN_KIND
+                    || ((cell.kind == TEXT_KIND || cell.kind == IMAGE_KIND) && !cell.prompt().trim().is_empty())));
         if !runs {
+            return;
+        }
+        // In a project with a pipeline, a draft that would make something
+        // becomes a step of the chain named after its recipe first, and then
+        // runs through request.py, as the Studio session manager settled.
+        if cell.step.is_none() && cell.kind != MARKDOWN_KIND && self.living_pipeline().is_some() {
+            let tab = recipe.id.clone();
+            self.adopt(tab, id, out);
             return;
         }
         out.push(AppMessage::RunCell {
@@ -881,7 +1647,7 @@ impl Session {
         recipe.cells = snap.cells;
         recipe.selected = snap.selected;
         recipe.attach_runs();
-        recipe.dirty = true;
+        recipe.touched();
         self.emit_cells(out);
     }
 
@@ -899,7 +1665,7 @@ impl Session {
         recipe.cells = snap.cells;
         recipe.selected = snap.selected;
         recipe.attach_runs();
-        recipe.dirty = true;
+        recipe.touched();
         self.emit_cells(out);
     }
 
@@ -1139,6 +1905,14 @@ impl Session {
         }
         let path = PathBuf::from(path);
         match read_recipe(&path) {
+            // A recipe whose cells all became steps of one chain opens as
+            // that chain's recipe, so it is never adopted a second time.
+            Ok(read) if adopted_chain(&read.cells).is_some() && self.living_pipeline().is_some() => {
+                if let Some(chain) = adopted_chain(&read.cells) {
+                    let query = protocol::canon::chain_steps(&chain);
+                    self.read_canon(query, Asked::Steps(chain, true), out);
+                }
+            }
             Ok(read) => {
                 let index = self.push_recipe(Some(path));
                 self.recipes[index].load(read);
@@ -1183,7 +1957,7 @@ impl Session {
 
     fn declared(&self) -> Vec<AppMessage> {
         let mut messages = vec![
-            AppMessage::Toolbar(toolbar(&self.adding)),
+            AppMessage::Toolbar(toolbar(&self.adding, self.in_chain(self.active))),
             AppMessage::Menu { rows: menu(self.project.is_some(), &self.chains) },
             AppMessage::Keys(keys()),
         ];
@@ -1270,6 +2044,14 @@ impl Recipe {
         self.attach_runs();
     }
 
+    /// A change that is the recipe's to write. A chain's recipe is its
+    /// steps in canon.sql, so nothing of it is ever unwritten.
+    fn touched(&mut self) {
+        if self.chain.is_none() {
+            self.dirty = true;
+        }
+    }
+
     fn snapshot(&mut self) {
         self.undo.push(Snap {
             cells: self.cells.clone(),
@@ -1305,7 +2087,9 @@ fn keep_ask() -> Ask {
 /// The toolbar, as the owner's reference binds it from its start up to the
 /// type dropdown: the pointer, +, cut, copy, paste, delete, run, stop, Run
 /// All, and the dropdown, which shows the kind + adds.
-fn toolbar(adding: &str) -> Toolbar {
+/// The toolbar. In a chain's recipe, `chain`, + adds a step, which makes
+/// an image or a written document, so its kinds are those, never "LLM".
+fn toolbar(adding: &str, chain: bool) -> Toolbar {
     let button = |icon: &str, tip: &str, action: Option<&str>, enabled: bool, selected: bool| ToolItem::Button {
         icon: icon.into(),
         tip: tip.into(),
@@ -1330,17 +2114,59 @@ fn toolbar(adding: &str) -> Toolbar {
             // Run All waits for a later version.
             button("forward", "Run all", None, false, false),
             ToolItem::Separator,
-            ToolItem::Menu {
-                icon: String::new(),
-                label: kind_label(adding).into(),
-                enabled: true,
-                rows: vec![row("LLM", "kind_text"), row("Markdown", "kind_markdown"), row("Image", "kind_image")],
+            if chain {
+                ToolItem::Menu {
+                    icon: String::new(),
+                    label: step_word(adding).into(),
+                    enabled: true,
+                    rows: vec![row("Image", "kind_image"), row("Document", "kind_text")],
+                }
+            } else {
+                ToolItem::Menu {
+                    icon: String::new(),
+                    label: kind_label(adding).into(),
+                    enabled: true,
+                    rows: vec![row("LLM", "kind_text"), row("Markdown", "kind_markdown"), row("Image", "kind_image")],
+                }
             },
         ],
         trailing: Vec::new(),
         options: Vec::new(),
         options_trailing: Vec::new(),
     }
+}
+
+/// A step the agent writes, as Skills records one.
+const AGENT_ENDPOINT: &str = r#"{"kind": "agent"}"#;
+
+/// Refusals in a chain's recipe, whose cells are the chain's steps: they
+/// keep their places, as Skills numbers them, and are kept, since Skills
+/// removes no step.
+const NOT_MOVED: &str = "A chain's cells keep their places.";
+const NOT_DELETED: &str = "A chain's cells are its steps, so they can't be deleted.";
+const STEP_NOT_COPIED: &str = "A step's cell can't be copied into a chain.";
+
+/// The notice when a recipe's cell cannot become a step, so the recipe
+/// cannot join its chain, whichever cell was run: the cell, by its number,
+/// with the reason under it.
+fn blocks_adoption(number: usize) -> String {
+    format!("Cell {number} keeps this recipe from joining its chain.")
+}
+
+/// The word a new step is named with, "Untitled <word>", for the kind +
+/// adds, in the conventions guide's cell kinds: an image, or else a written
+/// document. "Page" is a brief page's alone.
+fn step_word(kind: &str) -> &'static str {
+    match kind {
+        IMAGE_KIND => "Image",
+        _ => "Document",
+    }
+}
+
+/// A tab's notice cards, in the working area's bottom left: this one, or
+/// none.
+fn notices(tab: &str, notice: Option<protocol::Notice>) -> AppMessage {
+    AppMessage::Notices { tab: tab.to_string(), notices: notice.into_iter().collect(), corner: protocol::NoticeCorner::BottomLeft }
 }
 
 fn kind_label(kind: &str) -> &'static str {
@@ -1914,7 +2740,7 @@ mod tests {
         };
         let steps = vec![
             serde_json::json!({ "chain": "Otis", "order": 1, "name": "model sheet", "skill": "generate-model-sheet", "artifact": "Otis: model sheet", "endpoint": "openai-image-edit", "file": "library/otis.png" }),
-            serde_json::json!({ "chain": "Otis", "order": 1, "name": "model sheet, 2", "skill": "generate-model-sheet", "artifact": "Otis: model sheet, 2", "endpoint": "openai-image-edit", "file": "" }),
+            serde_json::json!({ "chain": "Otis", "order": 1, "name": "model sheet (2)", "skill": "generate-model-sheet", "artifact": "Otis: model sheet (2)", "endpoint": "openai-image-edit", "file": "" }),
             serde_json::json!({ "chain": "Otis", "order": 2, "name": "the line, voice take", "skill": "generate-voice", "artifact": "Otis: the line, voice take", "endpoint": "fal", "file": "library/line.wav" }),
         ];
         let out = session.handle(HostMessage::CanonRows { id, rows: steps, error: None });
@@ -1944,6 +2770,398 @@ mod tests {
         // Never written: its steps are its record.
         session.write_due(Instant::now() + WRITE_AFTER * 2);
         assert!(recipes(&folder).iter().all(|name| name != "Otis.smx"), "{:?}", recipes(&folder));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// A chain's recipe records each edit as a step or refuses it: a new
+    /// cell is a new step at the chain's end, asked with `edit_step`;
+    /// moving, deleting, and bringing in a cell are refused; and no cell
+    /// there runs unless it is a step. Read again, every cell has its step.
+    #[test]
+    fn a_chains_recipe_records_or_refuses_its_edits() {
+        let folder = project_folder("chain-edits");
+        std::fs::create_dir_all(folder.join("pipeline/002")).unwrap();
+        let mut session = Session::launch();
+        let out = session.handle(HostMessage::Project { folder: folder.display().to_string() });
+        let reads: Vec<(String, String)> = out.iter().filter_map(|message| match message {
+            AppMessage::ReadCanon { id, query } => Some((id.clone(), query.clone())),
+            _ => None,
+        }).collect();
+        let film = reads.iter().find(|(_, query)| query == protocol::canon::FILMS).expect("the film was not read").0.clone();
+        session.handle(HostMessage::CanonRows { id: film, rows: vec![serde_json::json!({ "name": "Last order" })], error: None });
+        let artifacts = reads.iter().find(|(_, query)| query == protocol::canon::ARTIFACT_FILES).expect("the artifacts were not read").0.clone();
+        session.handle(HostMessage::CanonRows { id: artifacts, rows: vec![serde_json::json!({ "artifact": "Otis: model sheet", "file": "library/otis.png" })], error: None });
+        let steps = vec![
+            serde_json::json!({ "chain": "Otis", "order": 1, "name": "model sheet", "skill": "generate-model-sheet", "artifact": "Otis: model sheet", "endpoint": "openai-image-edit", "file": "library/otis.png" }),
+            serde_json::json!({ "chain": "Otis", "order": 1, "name": "model sheet (2)", "skill": "generate-model-sheet", "artifact": "Otis: model sheet (2)", "endpoint": "openai-image-edit", "file": "" }),
+            serde_json::json!({ "chain": "Otis", "order": 2, "name": "the line, voice take", "skill": "generate-voice", "artifact": "Otis: the line, voice take", "endpoint": "fal", "file": "library/line.wav" }),
+        ];
+        let read_chain = |session: &mut Session, out: &[AppMessage], rows: Vec<serde_json::Value>| {
+            let Some(AppMessage::ReadCanon { id, query }) = out.iter().find(|message| matches!(message, AppMessage::ReadCanon { .. })).cloned() else {
+                panic!("the chain was not read");
+            };
+            assert_eq!(query, protocol::canon::chain_steps("Otis"));
+            session.handle(HostMessage::CanonRows { id, rows, error: None })
+        };
+        let out = session.handle(HostMessage::Command { id: "open_chain".into(), tab: None, arg: Some(serde_json::json!("Otis")), node: None, viewport: [0.0, 0.0] });
+        let out = read_chain(&mut session, &out, steps.clone());
+        let (cells, _) = last_cells(&out);
+        let tab = session.recipes[session.active].id.clone();
+        let on = |session: &mut Session, id: &str| session.handle(HostMessage::Command { id: id.into(), tab: Some(tab.clone()), arg: None, node: None, viewport: [0.0, 0.0] });
+        let refused = |out: &[AppMessage], reason: &str| {
+            assert!(out.iter().any(|message| matches!(message, AppMessage::Notices { notices, .. } if notices.iter().any(|notice| notice.text == reason))), "{out:?}");
+            assert!(!out.iter().any(|message| matches!(message, AppMessage::Cells { .. })), "{out:?}");
+        };
+
+        // + asks for a new step at the chain's end, and shows nothing until
+        // it is recorded.
+        on(&mut session, "kind_image");
+        let out = on(&mut session, "add_cell");
+        let Some(AppMessage::EditStep { id, tab: asked, step, order, artifact, skill, script, refs, endpoint, runs_as, .. }) = out.iter().find(|message| matches!(message, AppMessage::EditStep { .. })).cloned() else {
+            panic!("no step was asked for: {out:?}");
+        };
+        // It runs where a new Image cell does, which the host fills in.
+        assert_eq!(runs_as.map(|runs_as| (runs_as.endpoint, runs_as.kind)), Some((String::new(), protocol::IMAGE_KIND.to_string())));
+        assert_eq!((asked.as_str(), step.chain.as_str(), step.step.as_str(), order), (tab.as_str(), "Otis", "Untitled Image", Some(3)));
+        assert_eq!(artifact.as_deref(), Some("Last order: Untitled Image"));
+        assert_eq!((skill, script, refs, endpoint), (None, None, None, None));
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::Cells { .. })));
+        // The user's no is said, and nothing changes.
+        let out = session.handle(HostMessage::StepEdited { id, error: Some("Not run.".into()) });
+        refused(&out, "Not run.");
+        // Recorded, the chain is read again and the new cell shows active.
+        let out = on(&mut session, "add_below");
+        let Some(AppMessage::EditStep { id, step, .. }) = out.iter().find(|message| matches!(message, AppMessage::EditStep { .. })).cloned() else {
+            panic!("no step was asked for");
+        };
+        assert_eq!(step.step, "Untitled Image");
+        let out = session.handle(HostMessage::StepEdited { id, error: None });
+        let mut recorded = steps.clone();
+        recorded.push(serde_json::json!({ "chain": "Otis", "order": 3, "name": "Untitled Image", "skill": "", "artifact": "Last order: Untitled Image", "endpoint": "", "file": "" }));
+        let out = read_chain(&mut session, &out, recorded.clone());
+        let (cells_now, selected) = last_cells(&out);
+        assert_eq!(cells_now.len(), cells.len() + 1);
+        assert_eq!(selected.as_deref(), Some("Otis/3"));
+        // A second new cell takes the next free name.
+        let out = on(&mut session, "add_above");
+        assert!(out.iter().any(|message| matches!(message, AppMessage::EditStep { step, order: Some(4), .. } if step.step == "Untitled Image 2")));
+
+        // Moving, deleting, cutting, and pasting a step's cell are refused.
+        let first = cells_now[0].id.clone();
+        refused(&session.handle(HostMessage::MoveCell { tab: tab.clone(), cell: first.clone(), to: 1 }), NOT_MOVED);
+        refused(&session.handle(HostMessage::DeleteCell { tab: tab.clone(), cell: first.clone() }), NOT_DELETED);
+        refused(&on(&mut session, "cut"), NOT_DELETED);
+        refused(&on(&mut session, "paste"), STEP_NOT_COPIED);
+
+        // A conversation's cell dropped in becomes a step after those asked
+        // for: its files in work/ are filed first, then the step holds its
+        // prompt and references, and what it made is put in use.
+        let mut dropped = Cell::text(protocol::cell_id(), "The keeper at the counter.");
+        dropped.kind = protocol::IMAGE_KIND.to_string();
+        dropped.input.push(CellPart::Path { path: "work/images/pose.png".into(), media_type: "image/png".into(), role: Some("Reference, the pose".into()), field: None });
+        dropped.input.push(CellPart::Path { path: "library/otis.png".into(), media_type: "image/png".into(), role: None, field: None });
+        dropped.output = vec![CellPart::Path { path: folder.join("work/images/keeper.png").display().to_string(), media_type: "image/png".into(), role: None, field: None }];
+        dropped.endpoint = Some("openrouter".into());
+        dropped.model = Some("openai/gpt-image-2.5-sunburst".into());
+        let out = session.handle(HostMessage::InsertCell { tab: tab.clone(), index: 0, cell: Some(dropped) });
+        let filing = |out: &[AppMessage]| -> Vec<(String, Vec<String>, String)> {
+            out.iter().filter_map(|message| match message {
+                AppMessage::FileResource { path, from, id: Some(id), .. } => Some((path.clone(), from.clone(), id.clone())),
+                _ => None,
+            }).collect()
+        };
+        let filed = |path: &str| path.replace("work/images/", "prompts/resources/2026-11-20_10-00-");
+        // Its reference in work/ first, from nothing.
+        let first = filing(&out);
+        assert_eq!(first.iter().map(|(path, from, _)| (path.as_str(), from.len())).collect::<Vec<_>>(), [("work/images/pose.png", 0)]);
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::EditStep { .. })));
+        // Then what it made, from the files its references name, as Skills'
+        // check of a take asks.
+        let out = session.handle(HostMessage::Filed { id: first[0].2.clone(), file: filed(&first[0].0), error: None });
+        let second = filing(&out);
+        assert_eq!(second.len(), 1);
+        assert_eq!((second[0].0.as_str(), second[0].1.clone()), ("work/images/keeper.png", vec!["prompts/resources/2026-11-20_10-00-pose.png".to_string(), "library/otis.png".to_string()]));
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::EditStep { .. })));
+        let out = session.handle(HostMessage::Filed { id: second[0].2.clone(), file: filed(&second[0].0), error: None });
+        let Some(AppMessage::EditStep { id, step, order, template, refs, artifact, runs_as, .. }) = out.iter().find(|message| matches!(message, AppMessage::EditStep { .. })).cloned() else {
+            panic!("no step was asked for: {out:?}");
+        };
+        // Untitled Image 2 at 4 is still asked for, so this is 5.
+        assert_eq!((step.step.as_str(), order, artifact.as_deref()), ("Untitled Image 3", Some(5), Some("Last order: Untitled Image 3")));
+        assert_eq!(template.as_deref(), Some("The keeper at the counter."));
+        let refs: serde_json::Value = serde_json::from_str(&refs.unwrap()).unwrap();
+        // A reference to a published artifact's file names the artifact, as
+        // steps name canon, so touches follows it; a new file stays a file.
+        assert_eq!(refs, serde_json::json!([{ "file": "prompts/resources/2026-11-20_10-00-pose.png", "role": "Reference, the pose" }, { "artifact": "Otis: model sheet" }]));
+        // It runs where the cell ran, which the host records as Skills' request.
+        let runs_as = runs_as.expect("no endpoint");
+        assert_eq!((runs_as.endpoint.as_str(), runs_as.model.as_deref(), runs_as.kind.as_str()), ("openrouter", Some("openai/gpt-image-2.5-sunburst"), protocol::IMAGE_KIND));
+        let out = session.handle(HostMessage::StepEdited { id, error: None });
+        // Put in use only once the chain's read shows its cell, since the
+        // host finds the cell's step among the cells declared.
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::UseTake { .. })));
+        let mut shown = recorded.clone();
+        shown.push(serde_json::json!({ "chain": "Otis", "order": 5, "name": "Untitled Image 3", "skill": "", "artifact": "Last order: Untitled Image 3", "endpoint": "openrouter-image", "file": "" }));
+        let out = read_chain(&mut session, &out, shown);
+        assert!(out.iter().any(|message| matches!(message, AppMessage::UseTake { cell, path, .. }
+            if path == "prompts/resources/2026-11-20_10-00-keeper.png" && cell.path == "pipeline/002/canon.sql#Otis" && cell.item.as_deref() == Some("Otis/5"))), "{out:?}");
+        let (shown_cells, _) = last_cells(&out);
+        assert_eq!(shown_cells.last().map(|cell| cell.kind.as_str()), Some(protocol::IMAGE_KIND));
+        // A refused Use is said.
+        refused(&session.handle(HostMessage::TakeUsed { tab: tab.clone(), path: String::new(), artifact: None, error: Some("The take could not be put in use.".into()) }), "The take could not be put in use.");
+        // A file that could not be filed stops its cell, and says why.
+        let mut failing = Cell::text(protocol::cell_id(), "");
+        failing.output = vec![CellPart::Path { path: "work/images/gone.png".into(), media_type: "image/png".into(), role: None, field: None }];
+        let out = session.handle(HostMessage::InsertCell { tab: tab.clone(), index: 0, cell: Some(failing) });
+        let Some(AppMessage::FileResource { id: Some(id), .. }) = out.iter().find(|message| matches!(message, AppMessage::FileResource { .. })).cloned() else {
+            panic!("nothing was filed");
+        };
+        let out = session.handle(HostMessage::Filed { id, file: String::new(), error: Some("No such file.".into()) });
+        refused(&out, "No such file.");
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::EditStep { .. })));
+        let out = on(&mut session, "notice_close");
+        assert!(out.iter().any(|message| matches!(message, AppMessage::Notices { notices, .. } if notices.is_empty())));
+
+        // A step's cell runs as its step, whatever its prompt holds: here the
+        // brought cell's, active since its chain was read.
+        let out = on(&mut session, "run");
+        assert!(out.iter().any(|message| matches!(message, AppMessage::RunCell { cell, .. } if cell == "Otis/5")), "{out:?}");
+        // A cell with no step never runs in a chain's recipe.
+        session.recipes[session.active].cells.push(Cell::text("draft", "a prompt"));
+        session.recipes[session.active].selected = Some("draft".into());
+        assert!(!on(&mut session, "run").iter().any(|message| matches!(message, AppMessage::RunCell { .. })));
+
+        // Opened again, every cell has its step, and nothing was written.
+        let mut restored = Session::restored();
+        restored.handle(HostMessage::Project { folder: folder.display().to_string() });
+        let out = restored.handle(HostMessage::Open { path: Some(folder.join("pipeline/002/canon.sql#Otis").display().to_string()) });
+        let out = read_chain(&mut restored, &out, recorded);
+        let (cells, _) = last_cells(&out);
+        assert_eq!(cells.len(), 3);
+        assert!(cells.iter().all(|cell| cell.step.is_some()));
+        assert!(!restored.recipes.iter().any(|recipe| recipe.dirty));
+        // The chain's kinds are what a step makes, never "LLM".
+        let Some(AppMessage::Toolbar(bar)) = session.declared().into_iter().find(|message| matches!(message, AppMessage::Toolbar(_))) else {
+            panic!("no toolbar");
+        };
+        let Some(ToolItem::Menu { label, rows, .. }) = bar.items.last() else { panic!("no kinds") };
+        assert_eq!((label.as_str(), rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>()), ("Image", vec!["Image", "Document"]));
+        // A new written document is the agent's, as Last order records one,
+        // so Claude Code can make it too.
+        on(&mut session, "kind_text");
+        let out = on(&mut session, "add_cell");
+        assert!(out.iter().any(|message| matches!(message, AppMessage::EditStep { step, endpoint: Some(endpoint), runs_as: None, .. }
+            if step.step == "Untitled Document" && endpoint == AGENT_ENDPOINT)), "{out:?}");
+        session.write_due(Instant::now() + WRITE_AFTER * 2);
+        assert!(recipes(&folder).iter().all(|name| name != "Otis.smx"), "{:?}", recipes(&folder));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// New recipe in a project opens at once as a recipe of a new chain,
+    /// named as a new recipe is, after the last, and records nothing until
+    /// its first step is recorded: then its chain, so one closed empty
+    /// leaves nothing in canon. In a folder with no pipeline it is a draft
+    /// recipe, as outside a project.
+    #[test]
+    fn a_new_recipe_in_a_project_is_a_chain() {
+        let folder = project_folder("new-chain");
+        std::fs::create_dir_all(folder.join("pipeline/002")).unwrap();
+        let mut session = Session::launch();
+        let out = session.handle(HostMessage::Project { folder: folder.display().to_string() });
+        let Some(AppMessage::ReadCanon { id, .. }) = out.iter().find(|message| matches!(message, AppMessage::ReadCanon { query, .. } if query == protocol::canon::CHAINS)).cloned() else {
+            panic!("the chains were not read");
+        };
+        session.handle(HostMessage::CanonRows { id, rows: vec![serde_json::json!({ "name": "Otis", "order": 3, "title": "" })], error: None });
+        session.film = Some(String::from("Last order"));
+        let out = command(&mut session, "new_recipe");
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::EditChain { .. } | AppMessage::EditStep { .. })), "{out:?}");
+        let (cells, _) = last_cells(&out);
+        assert!(cells.is_empty());
+        let recipe = &session.recipes[session.active];
+        assert_eq!((recipe.chain.as_deref(), recipe.unrecorded), (Some("Untitled Recipe 2"), Some(4)), "the launch recipe holds the first name");
+        let tab = recipe.id.clone();
+        // Closed empty: nothing was asked of canon.
+        let out = session.handle(HostMessage::Command { id: "close_tab".into(), tab: Some(tab), arg: None, node: None, viewport: [0.0, 0.0] });
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::EditChain { .. } | AppMessage::EditStep { .. })));
+        // Its first step is asked first, then its chain, then it shows.
+        command(&mut session, "new_recipe");
+        let tab = session.recipes[session.active].id.clone();
+        let out = session.handle(HostMessage::Command { id: "add_cell".into(), tab: Some(tab.clone()), arg: None, node: None, viewport: [0.0, 0.0] });
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::EditChain { .. })));
+        let Some(AppMessage::EditStep { id, step, order: Some(1), .. }) = out.iter().find(|message| matches!(message, AppMessage::EditStep { .. })).cloned() else {
+            panic!("no first step was asked for: {out:?}");
+        };
+        let chain = step.chain.clone();
+        let out = session.handle(HostMessage::StepEdited { id, error: None });
+        let Some(AppMessage::EditChain { id, chain: asked, order, .. }) = out.iter().find(|message| matches!(message, AppMessage::EditChain { .. })).cloned() else {
+            panic!("no chain was asked for: {out:?}");
+        };
+        assert_eq!((asked.as_str(), order), (chain.as_str(), 4));
+        let out = session.handle(HostMessage::CanonEdited { id, error: None });
+        assert!(out.iter().any(|message| matches!(message, AppMessage::ReadCanon { query, .. } if *query == protocol::canon::chain_steps(&chain))), "{out:?}");
+        let recipe = session.recipes.iter().find(|recipe| recipe.id == tab).unwrap();
+        assert_eq!(recipe.unrecorded, None);
+        assert_eq!(recipe.path, Some(folder.join(protocol::canon::chain_path("002", &chain))));
+        session.write_due(Instant::now() + WRITE_AFTER * 2);
+        assert!(recipes(&folder).iter().all(|name| !name.starts_with("Untitled Recipe 2")), "{:?}", recipes(&folder));
+        let _ = std::fs::remove_dir_all(&folder);
+        // A folder with no pipeline: a draft recipe, as before.
+        let bare = project_folder("new-chain-bare");
+        let mut session = Session::launch();
+        session.handle(HostMessage::Project { folder: bare.display().to_string() });
+        let out = command(&mut session, "new_recipe");
+        assert!(session.recipes[session.active].chain.is_none());
+        assert!(out.iter().any(|message| matches!(message, AppMessage::Contents { .. })));
+        let _ = std::fs::remove_dir_all(bare);
+    }
+
+    /// The first run of a draft in an ordinary recipe of a project makes the
+    /// whole recipe its chain's: each cell with something in it, in order, a
+    /// step, the chain named after the recipe, free among the chains, and
+    /// recorded once its first step is. A step refused stops it, and the next
+    /// run goes on from there. Then the recipe is its chain's, and the cell
+    /// asked for runs, as its step, never straight on its endpoint.
+    #[test]
+    fn a_drafts_first_run_makes_its_recipe_a_chain() {
+        let folder = project_folder("adopt");
+        std::fs::create_dir_all(folder.join("pipeline/001")).unwrap();
+        let mut session = Session::launch();
+        session.handle(HostMessage::Project { folder: folder.display().to_string() });
+        session.film = Some(String::from("Last order"));
+        // A recipe named like an existing chain gets a chain of its own.
+        session.chains = vec![protocol::canon::Chain { name: "Otis".into(), order: 1, title: String::new() }];
+        session.recipes[0].label = String::from("Otis");
+        let tab = session.recipes[0].id.clone();
+        let first = session.recipes[0].cells[0].id.clone();
+        session.handle(HostMessage::EditCell { tab: tab.clone(), cell: first.clone(), input: text("The beat sheet."), settings: None, endpoint: None, model: None });
+        command(&mut session, "kind_image");
+        let out = command(&mut session, "add_cell");
+        let second = last_cells(&out).0.last().unwrap().id.clone();
+        session.handle(HostMessage::EditCell { tab: tab.clone(), cell: second.clone(), input: text("Otis at the counter."), settings: None, endpoint: None, model: None });
+        command(&mut session, "add_cell");
+        // The image runs: the recipe's first cell is made a step first.
+        session.handle(HostMessage::SelectCell { tab: tab.clone(), cell: second.clone() });
+        let out = command(&mut session, "run");
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::RunCell { .. } | AppMessage::EditChain { .. })), "{out:?}");
+        let Some(AppMessage::EditStep { id, step, order, template, .. }) = out.iter().find(|message| matches!(message, AppMessage::EditStep { .. })).cloned() else {
+            panic!("no step was asked for: {out:?}");
+        };
+        assert_eq!((step.chain.as_str(), step.step.as_str(), order, template.as_deref()), ("Otis 2", "Untitled Document", Some(1), Some("The beat sheet.")));
+        // Refused, it stops, and says which cell blocks it and why, though
+        // the second cell was run.
+        let out = session.handle(HostMessage::StepEdited { id, error: Some("This cell cannot run on “Ollama”.".into()) });
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::EditChain { .. } | AppMessage::EditStep { .. } | AppMessage::RunCell { .. })));
+        assert!(out.iter().any(|message| matches!(message, AppMessage::Notices { notices, .. }
+            if notices.iter().any(|notice| notice.text == "Cell 1 keeps this recipe from joining its chain." && notice.detail == "This cell cannot run on “Ollama”."))), "{out:?}");
+        // Run again: the first step, then its chain, then the next cell.
+        let out = command(&mut session, "run");
+        let Some(AppMessage::EditStep { id, .. }) = out.iter().find(|message| matches!(message, AppMessage::EditStep { .. })).cloned() else {
+            panic!("no step was asked for again: {out:?}");
+        };
+        let out = session.handle(HostMessage::StepEdited { id, error: None });
+        let Some(AppMessage::EditChain { id, chain, order, .. }) = out.iter().find(|message| matches!(message, AppMessage::EditChain { .. })).cloned() else {
+            panic!("no chain was asked for: {out:?}");
+        };
+        assert_eq!((chain.as_str(), order), ("Otis 2", 2));
+        let out = session.handle(HostMessage::CanonEdited { id, error: None });
+        let (cells, _) = last_cells(&out);
+        assert_eq!(cells[0].step.as_ref().map(|step| step.step.as_str()), Some("Untitled Document"));
+        let Some(AppMessage::EditStep { id, step, order, .. }) = out.iter().find(|message| matches!(message, AppMessage::EditStep { .. })).cloned() else {
+            panic!("the next cell was not made a step: {out:?}");
+        };
+        assert_eq!((step.chain.as_str(), step.step.as_str(), order), ("Otis 2", "Untitled Image", Some(2)));
+        // The last cell is blank, so this was the last step: the recipe is
+        // its chain's, read from canon, and the image runs as its step.
+        let out = session.handle(HostMessage::StepEdited { id, error: None });
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::EditChain { .. })));
+        let Some(AppMessage::ReadCanon { id, query }) = out.iter().find(|message| matches!(message, AppMessage::ReadCanon { .. })).cloned() else {
+            panic!("the chain was not read: {out:?}");
+        };
+        assert_eq!(query, protocol::canon::chain_steps("Otis 2"));
+        assert_eq!(session.recipes[0].chain.as_deref(), Some("Otis 2"));
+        let rows = vec![
+            serde_json::json!({ "chain": "Otis 2", "order": 1, "name": "Untitled Document", "skill": "", "artifact": "Last order: Untitled Document", "endpoint": "agent", "file": "" }),
+            serde_json::json!({ "chain": "Otis 2", "order": 2, "name": "Untitled Image", "skill": "", "artifact": "Last order: Untitled Image", "endpoint": "openrouter-image", "file": "" }),
+        ];
+        let out = session.handle(HostMessage::CanonRows { id, rows, error: None });
+        assert!(out.iter().any(|message| matches!(message, AppMessage::RunCell { cell, .. } if cell == "Otis 2/2")), "{out:?}");
+        // From now on a chain's recipe: its cells keep their places.
+        let out = session.handle(HostMessage::MoveCell { tab: tab.clone(), cell: String::from("Otis 2/1"), to: 1 });
+        assert!(out.iter().any(|message| matches!(message, AppMessage::Notices { notices, .. } if notices.iter().any(|notice| notice.text == NOT_MOVED))));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// A recipe made its chain's is written once more as its steps, so its
+    /// file, opened again, opens as the chain's recipe and is never adopted
+    /// a second time; and a note adopted with it is the agent's document,
+    /// never a step that runs nowhere.
+    #[test]
+    fn an_adopted_recipe_opens_again_as_its_chain() {
+        let folder = project_folder("adopted-again");
+        std::fs::create_dir_all(folder.join("pipeline/001")).unwrap();
+        let file = folder.join("Notes.smx");
+        let mut note = Cell::text("note", "## The beat");
+        note.kind = String::from(MARKDOWN_KIND);
+        let mut image = Cell::text("image", "Otis at the counter.");
+        image.kind = String::from(IMAGE_KIND);
+        write_recipe(&file, &[note, image], Some("image")).unwrap();
+        let mut session = Session::restored();
+        session.handle(HostMessage::Project { folder: folder.display().to_string() });
+        session.film = Some(String::from("Last order"));
+        session.handle(HostMessage::Open { path: Some(file.display().to_string()) });
+        let tab = session.recipes[session.active].id.clone();
+        let out = session.handle(HostMessage::Command { id: "run".into(), tab: Some(tab.clone()), arg: None, node: None, viewport: [0.0, 0.0] });
+        let Some(AppMessage::EditStep { id, step, endpoint, runs_as, .. }) = out.iter().find(|message| matches!(message, AppMessage::EditStep { .. })).cloned() else {
+            panic!("no step was asked for: {out:?}");
+        };
+        assert_eq!((step.chain.as_str(), endpoint.as_deref(), runs_as), ("Notes", Some(AGENT_ENDPOINT), None));
+        let out = session.handle(HostMessage::StepEdited { id, error: None });
+        let Some(AppMessage::EditChain { id, .. }) = out.iter().find(|message| matches!(message, AppMessage::EditChain { .. })).cloned() else {
+            panic!("no chain was asked for");
+        };
+        let out = session.handle(HostMessage::CanonEdited { id, error: None });
+        let Some(AppMessage::EditStep { id, .. }) = out.iter().find(|message| matches!(message, AppMessage::EditStep { .. })).cloned() else {
+            panic!("the image was not made a step");
+        };
+        session.handle(HostMessage::StepEdited { id, error: None });
+        // Its file now holds its steps; opened again, it is the chain's.
+        let read = read_recipe(&file).unwrap();
+        assert_eq!(adopted_chain(&read.cells).as_deref(), Some("Notes"));
+        let mut again = Session::restored();
+        again.handle(HostMessage::Project { folder: folder.display().to_string() });
+        let out = again.handle(HostMessage::Open { path: Some(file.display().to_string()) });
+        assert!(out.iter().any(|message| matches!(message, AppMessage::ReadCanon { query, .. } if *query == protocol::canon::chain_steps("Notes"))), "{out:?}");
+        assert!(again.recipes.is_empty(), "it opened as a recipe of drafts");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// A chain or step made elsewhere, such as in Claude Code, shows: when
+    /// canon.sql changes, the chains and every open chain are read again.
+    #[test]
+    fn a_change_to_canon_reads_the_chains_again() {
+        let folder = project_folder("chain-refresh");
+        std::fs::create_dir_all(folder.join("pipeline/002")).unwrap();
+        let canon = folder.join("pipeline/002/canon.sql");
+        std::fs::write(&canon, "-- canon\n").unwrap();
+        let mut session = Session::launch();
+        session.handle(HostMessage::Project { folder: folder.display().to_string() });
+        let out = session.handle(HostMessage::Command { id: "open_chain".into(), tab: None, arg: Some(serde_json::json!("Otis")), node: None, viewport: [0.0, 0.0] });
+        let Some(AppMessage::ReadCanon { id, .. }) = out.iter().find(|message| matches!(message, AppMessage::ReadCanon { .. })).cloned() else {
+            panic!("the chain was not read");
+        };
+        let step = serde_json::json!({ "chain": "Otis", "order": 1, "name": "model sheet", "skill": "generate-model-sheet", "artifact": "Otis: model sheet", "endpoint": "openai-image-edit", "file": "library/otis.png" });
+        session.handle(HostMessage::CanonRows { id, rows: vec![step], error: None });
+        // Unchanged, nothing is read.
+        assert!(!session.tick().iter().any(|message| matches!(message, AppMessage::ReadCanon { .. })));
+        // Changed, the chains and the open chain are read again.
+        let file = std::fs::OpenOptions::new().write(true).open(&canon).unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
+        let queries: Vec<String> = session.tick().into_iter().filter_map(|message| match message {
+            AppMessage::ReadCanon { query, .. } => Some(query),
+            _ => None,
+        }).collect();
+        assert_eq!(queries, [protocol::canon::CHAINS.to_string(), protocol::canon::ARTIFACT_FILES.to_string(), protocol::canon::chain_steps("Otis")]);
+        assert!(!session.tick().iter().any(|message| matches!(message, AppMessage::ReadCanon { .. })));
         let _ = std::fs::remove_dir_all(folder);
     }
 }
