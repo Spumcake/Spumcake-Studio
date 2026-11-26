@@ -191,14 +191,30 @@ fn plain(ui: &mut egui::Ui, layers: &Layers, paged: bool, sent: &mut Vec<Sent>) 
                 x + 30.0
             }
         };
+        // A mark, such as the seal on what is in use, sits at the right,
+        // and the value before it, as an image row has them.
+        let mut end = rect.right() - 12.0;
+        if let Some(mark) = &node.mark {
+            toolbar::paint_icon(ui.painter(), pos2(end, rect.center().y), mark, S.of(13.0), MUTED);
+            end -= 18.0;
+        }
         let right = match &node.value {
-            Some(value) => paint_value(ui.painter(), value, rect.right() - 12.0, rect.center().y) - VALUE_GAP,
+            Some(value) => paint_value(ui.painter(), value, end, rect.center().y) - VALUE_GAP,
+            None if node.mark.is_some() => end - VALUE_GAP,
             None => rect.right() - 8.0,
         };
         let mut job = egui::text::LayoutJob::simple_singleline(node.name.clone(), name_font(), TEXT);
         job.wrap = egui::text::TextWrapping::truncate_at_width((right - name_left).max(1.0));
         let galley = ui.painter().layout_job(job);
         ui.painter().galley(pos2(name_left, rect.center().y - galley.size().y / 2.0), galley, TEXT);
+        // A row not in use is drawn dimmer, and one out of date with the red
+        // outline, as in every other list.
+        if node.dim {
+            ui.painter().rect_filled(rect, 0.0, NOT_IN_USE);
+        }
+        if node.outlined {
+            ui.painter().rect_stroke(rect.shrink(1.0), 4.0, Stroke::new(2.0, OUT_OF_DATE), egui::StrokeKind::Inside);
+        }
         if response.clicked() {
             sent.push(Sent::Run(node.click.with_value(json!(false))));
         }
