@@ -961,19 +961,57 @@ fn cell_card(
 /// The tallest an image a tool looked at is shown under its row.
 const SHOWN_HEIGHT: f32 = 120.0;
 
-/// A PNG as a texture, decoded once per file; None for another kind of
-/// image, which shows by its path alone.
+/// A PNG as a texture, decoded once per file on a thread of its own, so a
+/// card or a row never waits on the disk; None until it is decoded, and for
+/// another kind of image, which shows by its path alone.
 pub(crate) fn shown_texture(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
     type Cache = std::collections::HashMap<String, egui::TextureHandle>;
     let id = egui::Id::new("tool-row-images");
     if let Some(known) = ctx.data(|data| data.get_temp::<Cache>(id).and_then(|cache| cache.get(path).cloned())) {
         return Some(known);
     }
-    let icon = std::fs::read(path).ok().and_then(|bytes| eframe::icon_data::from_png_bytes(&bytes).ok())?;
-    let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
-    let texture = ctx.load_texture(format!("tool-row:{path}"), image, egui::TextureOptions::LINEAR);
+    let decoded = decoded_image(ctx, path)?;
+    let texture = ctx.load_texture(format!("tool-row:{path}"), decoded, egui::TextureOptions::LINEAR);
     ctx.data_mut(|data| data.get_temp_mut_or_default::<Cache>(id).insert(path.to_string(), texture.clone()));
     Some(texture)
+}
+
+/// A file's decoding: under way, done and waiting to be uploaded, or not a
+/// PNG that could be read.
+enum Decoding {
+    Pending,
+    Ready(egui::ColorImage),
+    Failed,
+}
+
+/// The PNG at `path`, once a thread of its own has read and decoded it; the
+/// first ask starts it, and the window is woken when it is done.
+fn decoded_image(ctx: &egui::Context, path: &str) -> Option<egui::ColorImage> {
+    static DECODING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Decoding>>> = std::sync::OnceLock::new();
+    let decoding = DECODING.get_or_init(Default::default);
+    let mut known = decoding.lock().ok()?;
+    match known.get(path) {
+        Some(Decoding::Pending | Decoding::Failed) => None,
+        Some(Decoding::Ready(_)) => match known.remove(path) {
+            Some(Decoding::Ready(image)) => Some(image),
+            _ => None,
+        },
+        None => {
+            known.insert(path.to_string(), Decoding::Pending);
+            let (path, ctx) = (path.to_string(), ctx.clone());
+            std::thread::spawn(move || {
+                let image = std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| eframe::icon_data::from_png_bytes(&bytes).ok())
+                    .map(|icon| egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba));
+                if let Ok(mut known) = decoding.lock() {
+                    known.insert(path, image.map_or(Decoding::Failed, Decoding::Ready));
+                }
+                ctx.request_repaint();
+            });
+            None
+        }
+    }
 }
 
 /// A prepared request from a workspace, put in the composer as the person
