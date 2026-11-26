@@ -1126,6 +1126,9 @@ fn the_filmstrip_sends_focus_select_its_menus_and_reorder() {
     let rename = text_at(&window, "Rename");
     assert!(text_at(&window, "Duplicate").bottom() < thumbs[0].top() && text_at(&window, "Delete").bottom() < thumbs[0].top(), "the thumbnail's rows are not above it");
     assert!((text_at(&window, "Duplicate").left() - thumbs[0].left()).abs() < 40.0, "the thumbnail's rows are not over it");
+    // The stand-in logs what it is sent as it reads it, so the right-click's
+    // focus is waited for, never counted at once.
+    window.until(|_| command_ids(&dir).iter().filter(|id| *id == "strip_focus").count() >= 2);
     assert_eq!(command_ids(&dir).iter().filter(|id| *id == "strip_focus").count(), 2, "a right-click did not send focus");
     click(&mut window, rename.center());
     window.until(|_| !commands(&dir, "rename_item").is_empty());

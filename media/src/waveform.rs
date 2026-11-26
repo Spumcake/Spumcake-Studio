@@ -11,14 +11,21 @@ pub const INK: [u8; 4] = [120, 120, 128, 255];
 /// The loudest sample of each of `count` equal spans of a sound, from 0
 /// to 1.
 pub fn peaks(sound: &Sound, count: usize) -> Vec<f32> {
-    let frames = sound.len();
+    peaks_of_samples(&sound.samples, count)
+}
+
+/// The loudest sample of each of `count` equal spans of interleaved stereo
+/// samples, as a `Sound` or a mixed stretch of a film holds them, from 0
+/// to 1.
+pub fn peaks_of_samples(samples: &[f32], count: usize) -> Vec<f32> {
+    let frames = samples.len() / Sound::CHANNELS;
     if frames == 0 || count == 0 {
         return Vec::new();
     }
     (0..count)
         .map(|span| {
             let (from, to) = (span * frames / count, ((span + 1) * frames / count).max(span * frames / count + 1).min(frames));
-            sound.samples[from * Sound::CHANNELS..to * Sound::CHANNELS].iter().fold(0.0f32, |most, sample| most.max(sample.abs()))
+            samples[from * Sound::CHANNELS..to * Sound::CHANNELS].iter().fold(0.0f32, |most, sample| most.max(sample.abs()))
         })
         .collect()
 }
@@ -79,5 +86,8 @@ mod tests {
         let quiet: Vec<f32> = peaks.iter().map(|peak| peak / 20.0).collect();
         assert_eq!(pixel(&draw(&quiet, width, height), 5, 2), INK, "a quiet sound is drawn flat");
         assert!(draw(&[], width, height).iter().all(|byte| *byte == 0), "no sound drew something");
+        // A mixed stretch's raw samples give the same peaks as its sound.
+        assert_eq!(peaks_of_samples(&sound.samples, 8), peaks);
+        assert!(peaks_of_samples(&[], 8).is_empty());
     }
 }

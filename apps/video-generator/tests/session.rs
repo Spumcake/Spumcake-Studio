@@ -1522,11 +1522,12 @@ fn a_rounds_takes_are_shown_side_by_side() {
     program.view("the first round's take", |_, image| is(image.at(ALONE.0, ALONE.1), dusk, DUSK_FRAMES, 0));
     program.command("film_select", json!({ "value": 1, "extend": true }));
     program.command("frame", json!({ "step": 6 }));
-    let (view, _) = program.view("two rounds' takes side by side", |_, image| {
-        is(image.at(LEFT.0, LEFT.1), dusk, DUSK_FRAMES, 6) && is(image.at(RIGHT.0, RIGHT.1), dawn, DAWN_FRAMES, 6)
+    // The strip is checked in the same view as the image: the image file is
+    // replaced in place, so an earlier view could pass on a newer image.
+    let both = |view: &RasterView| view.film.as_ref().is_some_and(|film| film.items[0].chosen && film.items[1].chosen && !film.items[2].chosen);
+    let (view, _) = program.view("two rounds' takes side by side", |view, image| {
+        both(view) && is(image.at(LEFT.0, LEFT.1), dusk, DUSK_FRAMES, 6) && is(image.at(RIGHT.0, RIGHT.1), dawn, DAWN_FRAMES, 6)
     });
-    let film = view.film.unwrap();
-    assert!(film.items[0].chosen && film.items[1].chosen && !film.items[2].chosen);
     assert!(view.transport.is_some(), "the two have no transport row");
 
     // The gallery's take, beside the round's.
