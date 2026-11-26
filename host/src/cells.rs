@@ -31,9 +31,11 @@ pub(crate) enum CardAction {
     EditImage(String),
     /// A rendered Markdown cell was double-clicked: show its source.
     ShowSource(String),
-    /// An asset in a step's gallery was clicked, at this place: its menu,
-    /// for the cell, the file shown, and whether it is outlined.
-    Asset(String, String, Rect, bool),
+    /// An asset in a step's gallery, or a written block's file, was
+    /// clicked, at this place: its menu, for the cell, the file shown,
+    /// whether it is outlined, and whether it offers Edit, as a block's
+    /// file does not.
+    Asset(String, String, Rect, bool, bool),
 }
 
 pub(crate) enum Piece {
@@ -73,6 +75,10 @@ pub(crate) struct Run {
 /// Runs in progress, and the prompts being typed.
 pub(crate) struct Board {
     pub drafts: HashMap<String, String>,
+    /// The recipe cell being typed in, as drawn, by its application and
+    /// tab, so its words are sent when its tab closes or the window quits
+    /// before it loses focus.
+    pub editing: Option<(usize, String, protocol::Cell)>,
     /// The prompt last reported for a recipe cell, so a typed draft is not
     /// replaced by the copy the recipe has not echoed yet.
     pub committed: HashMap<String, String>,
@@ -102,6 +108,7 @@ impl Default for Board {
     fn default() -> Self {
         Self {
             drafts: HashMap::new(),
+            editing: None,
             committed: HashMap::new(),
             runs: Vec::new(),
             card_rect: None,
@@ -196,8 +203,8 @@ fn stream_into(route: crate::endpoints::Route, prompt: String, tx: Sender<Piece>
 }
 
 /// The word a cell's kind is drawn as. A text cell is "LLM", as the owner
-/// named it on 2026-10-27; a chain's document and script cells are
-/// "Document" and "Script", as approved on 2026-11-19; anything else is the
+/// named it on 2026-10-27; a chain's script cells are "Script", as approved
+/// on 2026-11-19, its written steps Markdown blocks; anything else is the
 /// kind as stored, including a kind this build does not run.
 pub(crate) fn kind_label(kind: &str) -> &str {
     match kind {
@@ -206,7 +213,6 @@ pub(crate) fn kind_label(kind: &str) -> &str {
         protocol::MARKDOWN_KIND => "Markdown",
         protocol::VIDEO_KIND => "Video",
         protocol::SOUND_KIND => "Audio",
-        protocol::canon::DOCUMENT_KIND => "Document",
         protocol::canon::SCRIPT_KIND => "Script",
         other => other,
     }
@@ -565,7 +571,12 @@ pub(crate) fn paint_card(
     let mid = card.top() + HEADER / 2.0;
     let tile = Rect::from_min_size(pos2(card.left() + PAD, mid - TILE / 2.0), vec2(TILE, TILE));
     painter.rect_filled(tile, 6.0, TILE_FILL);
-    let tile_icon = if cell.kind == protocol::IMAGE_KIND { "media-image" } else { "align-left" };
+    let tile_icon = match cell.kind.as_str() {
+        protocol::IMAGE_KIND => "media-image",
+        protocol::VIDEO_KIND => "media-video",
+        protocol::SOUND_KIND => "sound-high",
+        _ => "align-left",
+    };
     toolbar::paint_icon(&painter, tile.center(), tile_icon, 16.0, TEXT);
     let title = painter.text(
         pos2(tile.right() + 12.0, mid),
@@ -659,8 +670,10 @@ pub(crate) fn paint_card(
         field,
         egui::TextEdit::multiline(draft)
             .id(egui::Id::new(("cell-prompt", &cell.id)))
-            // A kind this build cannot run is shown, never edited.
-            .interactive(runs(&cell.kind))
+            // A kind this build cannot run is shown, never edited, but for
+            // a step's video or sound request: its prompt is edited by hand
+            // as its step's, and runs through request.py.
+            .interactive(runs(&cell.kind) || (cell.step.is_some() && (cell.kind == protocol::VIDEO_KIND || cell.kind == protocol::SOUND_KIND)))
             .frame(egui::Frame::NONE)
             .margin(egui::Margin::ZERO)
             .desired_width(field.width())
@@ -785,11 +798,23 @@ pub(crate) const OUT_OF_DATE: Color32 = Color32::from_rgb(220, 38, 38);
 /// An asset not in use, drawn dimmer under this veil.
 const NOT_IN_USE: Color32 = Color32::from_rgba_premultiplied(140, 140, 140, 140);
 
+/// One line of `text` at `at`, cut with "…" to fit `width`, so a long role
+/// or caption never runs into its neighbour. Returns where it ends.
+fn line_within(painter: &egui::Painter, at: egui::Pos2, align: Align2, text: &str, width: f32, color: Color32) -> f32 {
+    let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(ts::small(), color));
+    job.wrap = egui::text::TextWrapping { max_width: width.max(8.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let galley = painter.layout_job(job);
+    let rect = align.anchor_size(at, galley.size());
+    let right = rect.right();
+    painter.galley(rect.min, galley, color);
+    right
+}
+
 /// What a step's cell shows under its prompt, on a card `card_width`
 /// wide: its references and its gallery. Zero when it has neither.
 pub(crate) fn extras_height(filled: &crate::chain_cells::Filled, card_width: f32) -> f32 {
     let width = (card_width - 2.0 * PAD).max(60.0);
-    let references = filled.references.len() as f32 * REFERENCE_H;
+    let references = (filled.references.len() + usize::from(filled.own.is_some())) as f32 * REFERENCE_H;
     let rows = gallery_rows(&filled.tiles, width).len() as f32;
     let gallery = rows * (ASSET_H + CAPTION_H) + (rows - 1.0).max(0.0) * ASSET_GAP;
     if references + gallery == 0.0 { 0.0 } else { OUTPUT_PAD + references + gallery + OUTPUT_PAD }
@@ -832,6 +857,35 @@ pub(crate) fn paint_extras(ui: &egui::Ui, card: Rect, filled: &crate::chain_cell
     let top = card.bottom() - height;
     painter.hline(card.left() + PAD..=card.right() - PAD, top, egui::Stroke::new(1.0, HAIRLINE));
     let mut y = top + OUTPUT_PAD;
+    // Its own file, when its artifact is no asset in the gallery, such as a
+    // written document: by its name, with Skills' marks.
+    if let Some(own) = &filled.own {
+        let thumb = Rect::from_min_size(pos2(card.left() + PAD, y + (REFERENCE_H - REFERENCE_THUMB) / 2.0), vec2(REFERENCE_THUMB, REFERENCE_THUMB));
+        match thumbnails.get(&own.file) {
+            Some(texture) => paint_rounded(&painter, thumb, texture, 5.0),
+            None => {
+                painter.rect_filled(thumb, 5.0, TILE_FILL);
+                toolbar::paint_icon(&painter, thumb.center(), "page", 18.0, MUTED);
+            }
+        }
+        if own.outlined {
+            painter.rect_stroke(thumb, 5.0, egui::Stroke::new(2.0, OUT_OF_DATE), egui::StrokeKind::Inside);
+        }
+        let name = std::path::Path::new(&own.file).file_name().map_or_else(|| own.file.clone(), |name| name.to_string_lossy().into_owned());
+        let room = card.right() - PAD - thumb.right() - 10.0;
+        let x = line_within(&painter, pos2(thumb.right() + 10.0, thumb.center().y), Align2::LEFT_CENTER, &name, room - 90.0, TEXT);
+        if own.unverified {
+            line_within(&painter, pos2(x + 6.0, thumb.center().y), Align2::LEFT_CENTER, "· Unverified", 90.0, MUTED);
+        }
+        // Its file's menu has Ignore alone, as every outline has its
+        // Ignore; it is opened in a workspace only as the cell itself.
+        let row = Rect::from_min_max(pos2(card.left() + PAD, y), pos2(card.right() - PAD, y + REFERENCE_H));
+        let clicked = ui.interact(thumb, egui::Id::new(("cell-own", &filled.cell.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if clicked.clicked() || clicked.secondary_clicked() {
+            actions.push(CardAction::Asset(filled.cell.id.clone(), own.file.clone(), row.with_max_x(thumb.right()), own.outlined, false));
+        }
+        y += REFERENCE_H;
+    }
     for shown in &filled.references {
         let thumb = Rect::from_min_size(pos2(card.left() + PAD, y + (REFERENCE_H - REFERENCE_THUMB) / 2.0), vec2(REFERENCE_THUMB, REFERENCE_THUMB));
         match thumbnails.get(&shown.path) {
@@ -841,12 +895,14 @@ pub(crate) fn paint_extras(ui: &egui::Ui, card: Rect, filled: &crate::chain_cell
             }
         }
         let mid = thumb.center().y;
+        let end = card.right() - PAD;
         let mut x = thumb.right() + 10.0;
         if let Some(role) = shown.role.as_deref().filter(|role| !role.is_empty()) {
-            x = painter.text(pos2(x, mid), Align2::LEFT_CENTER, role, ts::small(), TEXT).right() + 6.0;
+            // The role takes at most two thirds, so what it is always shows.
+            x = line_within(&painter, pos2(x, mid), Align2::LEFT_CENTER, role, (end - x) * 2.0 / 3.0, TEXT) + 6.0;
             x = painter.text(pos2(x, mid), Align2::LEFT_CENTER, "·", ts::small(), MUTED).right() + 6.0;
         }
-        painter.text(pos2(x, mid), Align2::LEFT_CENTER, &shown.name, ts::small(), MUTED);
+        line_within(&painter, pos2(x, mid), Align2::LEFT_CENTER, &shown.name, end - x, MUTED);
         y += REFERENCE_H;
     }
     for row in gallery_rows(&filled.tiles, width) {
@@ -877,7 +933,7 @@ pub(crate) fn paint_extras(ui: &egui::Ui, card: Rect, filled: &crate::chain_cell
                 .interact(rect, egui::Id::new(("cell-asset", &filled.cell.id, index)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if clicked.clicked() || clicked.secondary_clicked() {
-                actions.push(CardAction::Asset(filled.cell.id.clone(), tile.path.clone(), rect, tile.in_use && tile.outlined));
+                actions.push(CardAction::Asset(filled.cell.id.clone(), tile.path.clone(), rect, tile.in_use && tile.outlined, true));
             }
             if tile.in_use && tile.outlined {
                 painter.rect_stroke(rect, 6.0, egui::Stroke::new(2.0, OUT_OF_DATE), egui::StrokeKind::Inside);
@@ -889,11 +945,15 @@ pub(crate) fn paint_extras(ui: &egui::Ui, card: Rect, filled: &crate::chain_cell
                 toolbar::paint_icon(&painter, seal, "check", 13.0, Color32::WHITE);
             }
             let iterations = if tile.iterations == 1 { String::from("1 iteration") } else { format!("{} iterations", tile.iterations) };
-            let mut caption = format!("Take {} · {iterations}", tile.number);
+            // A finishing of the shot is named by its role, under its takes.
+            let mut caption = match &tile.finishing {
+                Some(role) => role.clone(),
+                None => format!("Take {} · {iterations}", tile.number),
+            };
             if tile.unverified {
                 caption.push_str(" · Unverified");
             }
-            painter.text(pos2(rect.left(), rect.bottom() + 6.0), Align2::LEFT_TOP, caption, ts::small(), MUTED);
+            line_within(&painter, pos2(rect.left(), rect.bottom() + 6.0), Align2::LEFT_TOP, &caption, rect.width() + ASSET_GAP - 4.0, MUTED);
         }
         y += ASSET_H + CAPTION_H + ASSET_GAP;
     }
@@ -1077,6 +1137,6 @@ mod tests {
         assert_eq!(kind_label("plot"), "plot");
         assert_eq!(kind_label("text"), "LLM");
         assert_eq!(kind_label("video"), "Video");
-        assert_eq!((kind_label(protocol::canon::DOCUMENT_KIND), kind_label(protocol::canon::SCRIPT_KIND)), ("Document", "Script"));
+        assert_eq!(kind_label(protocol::canon::SCRIPT_KIND), "Script");
     }
 }

@@ -7,5 +7,9 @@ publish = false
 
 [dependencies]
 protocol = { path = "../../protocol" }
+media = { path = "../../media" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.152"
+# A brief audit's recorded hashes, checked as Skills records them. Already
+# in the lockfile through layers.
+sha2 = "=0.11.1"

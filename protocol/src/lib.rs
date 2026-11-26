@@ -1430,6 +1430,7 @@ mod tests {
             settings: None,
             current: Some(0),
             step: None,
+            transport: None,
         };
         let unknown = Cell {
             id: "22222222-2222-4222-8222-222222222222".into(),
@@ -1446,6 +1447,7 @@ mod tests {
             settings: None,
             current: None,
             step: None,
+            transport: None,
         };
         round_trip_app(AppMessage::Cells {
             tab: "recipe".into(),

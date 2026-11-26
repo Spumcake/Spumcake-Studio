@@ -79,8 +79,8 @@ enum TakeDone {
 }
 
 /// The warning's title, as `ig-dependency-warning` shows it.
-const SAVE_ITERATION_TITLE: &str = "Save a new iteration?";
-const SAVE_ITERATION: &str = "Save iteration";
+pub(crate) const SAVE_ITERATION_TITLE: &str = "Save a new iteration?";
+pub(crate) const SAVE_ITERATION: &str = "Save iteration";
 /// A take Use cannot put in use, since no recipe's step makes it.
 const IN_NO_RECIPE: &str = "This take is in no recipe yet, so it cannot be put in use.";
 /// A step that names no artifact to publish a take as.
@@ -611,7 +611,7 @@ fn carry(place: &Place, card: &Card, commit: bool) -> Result<(String, Option<u32
     let (artifact, file, request, made_from, with) = match &card.asked {
         Asked::Publish { artifact, source, from, with, sources, .. } => {
             if source.starts_with("work/") {
-                let stem = Path::new(source).file_stem().map(|stem| stem.to_string_lossy().to_string()).unwrap_or_else(|| String::from("published"));
+                let stem = Path::new(source).file_stem().map(|stem| undated(&stem.to_string_lossy()).to_string()).unwrap_or_else(|| String::from("published"));
                 // request.py names a resource by the minute and its name, so
                 // a second publish within the minute takes the next name.
                 let mut printed = Err(String::new());
@@ -727,6 +727,10 @@ fn asset_at(assets: Vec<crate::assets::Asset>, path: &str) -> Result<crate::asse
 /// Ignore: the take's artifact kept as it is, with Skills' own `keep`, so
 /// Claude Code reads it as kept too.
 fn ignore_take(place: &Place, path: &str) -> Result<(), String> {
+    // A recipe's written block keeps its step's artifact as a take does.
+    if let Some(artifact) = document_at(place, path)? {
+        return place.script("pipeline.py", &["keep", &place.pipeline, &artifact, "--reason", protocol::IGNORED_REASON]).map(|_| ());
+    }
     let asset = asset_at(assets_of(place)?, path)?;
     let Some(artifact) = asset.artifact.filter(|_| asset.in_use) else { return Ok(()) };
     place.script("pipeline.py", &["keep", &place.pipeline, &artifact, "--reason", protocol::IGNORED_REASON]).map(|_| ())
@@ -894,20 +898,18 @@ const NO_MIX_RECORD: &str = "This film has no record of what it was mixed from, 
 /// in use and other work in use was made from it. Returns the warning's
 /// words when it does.
 fn iteration_warning(place: &Place, path: &str) -> Result<Option<(String, String)>, String> {
+    // A recipe's written block is saved quietly, with no warning.
+    if document_at(place, path)?.is_some() {
+        return Ok(None);
+    }
     let assets = assets_of(place)?;
-    // A step's document, saved as its next version, is warned of as a take
-    // in use is: by what was made from it.
-    let document = document_at(place, path)?;
-    let asset = match &document {
-        Some(_) => None,
-        None => Some(asset_at(assets.clone(), path)?),
-    };
-    let Some(artifact) = document.clone().or_else(|| asset.as_ref().and_then(|asset| asset.artifact.clone().filter(|_| asset.in_use))) else { return Ok(None) };
+    let asset = asset_at(assets.clone(), path)?;
+    let Some(artifact) = asset.artifact.clone().filter(|_| asset.in_use) else { return Ok(None) };
     let reached: Value = serde_json::from_str(&place.script("pipeline.py", &["touches", &place.pipeline, "--artifact", &artifact, "--json"])?).map_err(|error| format!("What uses it could not be read: {error}"))?;
     let reached: Vec<&str> = reached.get("artifacts").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|reached| *reached != artifact).collect();
     let made: Vec<&crate::assets::Asset> = assets.iter().filter(|other| other.in_use && other.artifact.as_deref().is_some_and(|other| reached.contains(&other))).collect();
-    // Written documents made from it are other work too, each in its step's
-    // cell.
+    // A recipe's written blocks made from it are other work too, each in
+    // its step's cell.
     let canon = crate::prompt_page::read_canon(&place.scripts, &place.folder, &place.vars, &place.pipeline)?;
     let steps: Vec<Vec<String>> = place.rows("SELECT chain, ord, name, artifact FROM step")?;
     let documents: Vec<(Option<(String, i64)>, &str)> = reached
@@ -944,20 +946,15 @@ fn iteration_warning(place: &Place, path: &str) -> Result<Option<(String, String
         let title = titles.get(&chain).filter(|title| !title.trim().is_empty()).cloned().unwrap_or(chain);
         cells.push((title, step));
     }
-    let warning = match &asset {
-        Some(asset) => {
-            let take = take_number(place, &asset.first).map_or_else(|| String::from("This take"), |number| format!("Take {number}"));
-            format!("{take} is in use as a dependency, and new iterations would break canonical consistency.")
-        }
-        None => String::from(DOCUMENT_IN_USE),
-    };
+    let take = take_number(place, &asset.first).map_or_else(|| String::from("This take"), |number| format!("Take {number}"));
+    let warning = format!("{take} is in use as a dependency, and new iterations would break canonical consistency.");
     let cells = cell_names(&cells);
     let made_from = match (made.len(), documents.len()) {
         (1, 0) => format!("1 take in {cells} was made from it."),
         (takes, 0) => format!("{takes} takes in {cells} were made from it."),
-        (0, 1) => format!("1 document in {cells} was made from it."),
-        (0, documents) => format!("{documents} documents in {cells} were made from it."),
-        (takes, documents) => format!("{} and {} in {cells} were made from it.", counted(takes, "take"), counted(documents, "document")),
+        (0, 1) => format!("1 block in {cells} was made from it."),
+        (0, blocks) => format!("{blocks} blocks in {cells} were made from it."),
+        (takes, blocks) => format!("{} and {} in {cells} were made from it.", counted(takes, "take"), counted(blocks, "block")),
     };
     Ok(Some((warning, made_from)))
 }
@@ -1008,7 +1005,7 @@ fn save_iteration(place: &Place, path: &str, source: &str) -> Result<Option<Stri
     .into_iter()
     .filter(|(name, _)| canon.files.contains_key(name))
     .collect();
-    let stem = Path::new(source).file_stem().map(|stem| stem.to_string_lossy().to_string()).unwrap_or_else(|| String::from("iteration"));
+    let stem = Path::new(source).file_stem().map(|stem| undated(&stem.to_string_lossy()).to_string()).unwrap_or_else(|| String::from("iteration"));
     let mut printed = Err(String::new());
     for n in 1..10 {
         let name = if n == 1 { stem.clone() } else { format!("{stem}-{n}") };
@@ -1034,15 +1031,33 @@ fn save_iteration(place: &Place, path: &str, source: &str) -> Result<Option<Stri
     Ok(Some(filed))
 }
 
+/// A file's name without the date an earlier filing put before it, as
+/// `2026-11-10_03-05-` or, once a name is made a slug, `2026-11-10-03-05-`,
+/// so a new filing, which adds its own, never carries two.
+fn undated(stem: &str) -> &str {
+    let bytes = stem.as_bytes();
+    let digits = |range: std::ops::Range<usize>| bytes.get(range).is_some_and(|part| part.iter().all(u8::is_ascii_digit));
+    let dated = digits(0..4) && bytes.get(4) == Some(&b'-') && digits(5..7) && bytes.get(7) == Some(&b'-') && digits(8..10)
+        && matches!(bytes.get(10), Some(b'_' | b'-')) && digits(11..13) && bytes.get(13) == Some(&b'-') && digits(14..16) && bytes.get(16) == Some(&b'-');
+    if dated && stem.len() > 17 { &stem[17..] } else { stem }
+}
+
+/// The warning a script step's rebuild by hand asks first with, as a Save
+/// of its artifact's take in use would, or none when nothing uses it.
+pub(crate) fn rebuild_warning(scripts: &Path, folder: &Path, vars: &[(String, String)], pipeline: &str, artifact: &str) -> Result<Option<(String, String)>, String> {
+    let place = Place { folder: folder.to_path_buf(), scripts: scripts.to_path_buf(), vars: vars.to_vec(), pipeline: pipeline.to_string() };
+    let canon = crate::prompt_page::read_canon(scripts, folder, vars, pipeline)?;
+    let Some(file) = canon.files.get(artifact) else { return Ok(None) };
+    iteration_warning(&place, file)
+}
+
 /// "1 take" or "3 takes".
 fn counted(count: usize, noun: &str) -> String {
     if count == 1 { format!("1 {noun}") } else { format!("{count} {noun}s") }
 }
 
-/// What a Save on a step's document warns of when other work was made
-/// from it.
-const DOCUMENT_IN_USE: &str = "This document is in use as a dependency, and a new version would break canonical consistency.";
-const DOCUMENT_NOT_SAVED: &str = "The document could not be saved.";
+/// What a quiet Save of a step's document answers when Skills refused it.
+const DOCUMENT_NOT_SAVED: &str = "The block's edit could not be saved.";
 
 /// The step artifact a document is, when `path` is a written document canon
 /// publishes as one: never a reference asset, so never an iteration.
@@ -1054,14 +1069,15 @@ fn document_at(place: &Place, path: &str) -> Result<Option<String>, String> {
     Ok(canon.files.iter().find(|(_, file)| *file == path).map(|(artifact, _)| artifact.clone()))
 }
 
-/// A step's document saved as its artifact's next version: the edit filed
-/// from the version it was written over, with what that version was made
-/// from, and published in its place. A document is never an iteration, so
-/// it is filed `--from` the earlier version, never `--iterates` it.
+/// A step's document saved as its artifact's next version, quietly, as a
+/// recipe's Markdown block is edited in place: the edit filed from the
+/// version it was written over, with what that version was made from, and
+/// published in its place. A document is never an iteration, so it is
+/// filed `--from` the earlier version, never `--iterates` it.
 fn save_document(place: &Place, artifact: &str, path: &str, source: &str) -> Result<String, String> {
     let canon = crate::prompt_page::read_canon(&place.scripts, &place.folder, &place.vars, &place.pipeline)?;
     let sources: Vec<(String, String)> = version_sources(place, artifact, path).unwrap_or_default().into_iter().filter(|(name, _)| name != artifact && canon.files.contains_key(name)).collect();
-    let stem = Path::new(source).file_stem().map(|stem| stem.to_string_lossy().to_string()).unwrap_or_else(|| String::from("document"));
+    let stem = Path::new(source).file_stem().map(|stem| undated(&stem.to_string_lossy()).to_string()).unwrap_or_else(|| String::from("document"));
     let mut printed = Err(String::new());
     for n in 1..10 {
         let name = if n == 1 { stem.clone() } else { format!("{stem}-{n}") };
@@ -1764,13 +1780,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// Catches a step's document saved as an iteration, or not published:
-    /// Save on it files the edit from the version it was written over and
-    /// publishes it as its artifact's next version, never an iteration, and
-    /// asks nothing when nothing was made from it. Runs when
-    /// SPUMCAKE_SKILLS_SCRIPTS names the checkout's scripts.
+    /// Catches a recipe's written block saved as an iteration, not
+    /// published, or asked about: its Save files the edit from the version
+    /// it was written over and publishes it as its artifact's next version,
+    /// quietly; and catches a take's warning that leaves out a document
+    /// made from it. Runs when SPUMCAKE_SKILLS_SCRIPTS names the checkout's
+    /// scripts.
     #[test]
-    fn a_documents_save_is_its_next_version_never_an_iteration() {
+    fn a_documents_save_is_quiet_and_a_takes_warning_counts_documents() {
         let Ok(scripts) = std::env::var("SPUMCAKE_SKILLS_SCRIPTS") else { return };
         let folder = std::env::temp_dir().join(format!("document-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
@@ -1790,9 +1807,15 @@ mod tests {
         let first = skills("request.py", &["resource", "work/beats.md", "--name", "beats"]).lines().last().unwrap().trim().to_string();
         skills("pipeline.py", &["publish", "001", "the diner: beat sheet", "--file", &first, "--chain", "the story"]);
         let place = Place { folder: folder.clone(), scripts: PathBuf::from(&scripts), vars: Vec::new(), pipeline: String::from("001") };
-        assert_eq!(iteration_warning(&place, &first), Ok(None), "a Save on a document nothing was made from warned");
-        std::fs::write(folder.join("work/beats-2.md"), "# Beats\nThe bell rings.\n").unwrap();
-        let saved = save_iteration(&place, &first, "work/beats-2.md").unwrap().expect("nothing was filed");
+        assert_eq!(iteration_warning(&place, &first), Ok(None), "a document's Save asked first");
+        // The edit is written under the old file's own name, as a recipe's
+        // block is, and filed with one date.
+        let edit = format!("work/{}", Path::new(&first).file_name().unwrap().to_string_lossy());
+        std::fs::write(folder.join(&edit), "# Beats\nThe bell rings.\n").unwrap();
+        let saved = save_iteration(&place, &first, &edit).unwrap().expect("nothing was filed");
+        let name = Path::new(&saved).file_name().unwrap().to_string_lossy().to_string();
+        let rest = undated(&name);
+        assert!(rest != name && rest.starts_with("beats") && undated(rest) == rest, "the filed edit kept the old file's date: {saved}");
         let canon = crate::prompt_page::read_canon(&place.scripts, &folder, &[], "001").unwrap();
         assert_eq!(canon.files.get("the diner: beat sheet"), Some(&saved), "the Save was not published as the document's next version");
         let records = std::fs::read_to_string(folder.join("prompts/resources/records.jsonl")).unwrap();
@@ -1806,10 +1829,42 @@ mod tests {
         std::fs::write(folder.join("work/shots.md"), "# Shots\n").unwrap();
         let shots = skills("request.py", &["resource", "work/shots.md", "--name", "shots", "--from", &saved]).lines().last().unwrap().trim().to_string();
         skills("pipeline.py", &["publish", "001", "the diner: shot list", "--file", &shots, "--chain", "the story", "--from", "the diner: beat sheet", "the beats"]);
-        let (warning, made_from) = iteration_warning(&place, &saved).unwrap().expect("a Save on a document a shot list was written from gave no warning");
-        assert_eq!(warning, DOCUMENT_IN_USE);
-        assert!(made_from.starts_with("1 document in "), "{made_from}");
+        assert_eq!(iteration_warning(&place, &saved), Ok(None), "a document's Save asked first, though work was made from it");
+        // Saved again, the beat sheet outlines the shot list written from
+        // it, and Ignore on the shot list's file clears the outline.
+        let again = format!("work/{}", Path::new(&saved).file_name().unwrap().to_string_lossy());
+        std::fs::write(folder.join(&again), "# Beats\nThe bell rings twice.\n").unwrap();
+        save_iteration(&place, &saved, &again).unwrap();
+        let outlined = || -> Vec<String> {
+            let touches: Value = serde_json::from_str(&skills("pipeline.py", &["touches", "001", "--json"])).unwrap();
+            touches["out_of_date"].as_array().unwrap().iter().filter_map(|entry| entry["artifact"].as_str().map(String::from)).collect()
+        };
+        assert!(outlined().contains(&String::from("the diner: shot list")), "the shot list was not outlined: {:?}", outlined());
+        ignore_take(&place, &shots).unwrap();
+        assert!(!outlined().contains(&String::from("the diner: shot list")), "Ignore on a block left its outline");
+        // A layout whose only dependent is a document still warns its Save.
+        skills("pipeline.py", &["step", "001", "the story", "layout", "--order", "3", "--skill", "build-previs", "--artifact", "the diner: layout"]);
+        std::fs::write(folder.join("work/layout.png"), b"\x89PNG\r\n\x1a\nlayout").unwrap();
+        let layout = skills("request.py", &["resource", "work/layout.png", "--name", "layout"]).lines().last().unwrap().trim().to_string();
+        skills("pipeline.py", &["publish", "001", "the diner: layout", "--file", &layout, "--chain", "the story"]);
+        skills("pipeline.py", &["step", "001", "the story", "notes", "--order", "4", "--skill", "write-notes", "--artifact", "the diner: notes"]);
+        std::fs::write(folder.join("work/notes.md"), "# Notes\n").unwrap();
+        let notes = skills("request.py", &["resource", "work/notes.md", "--name", "notes", "--from", &layout]).lines().last().unwrap().trim().to_string();
+        skills("pipeline.py", &["publish", "001", "the diner: notes", "--file", &notes, "--chain", "the story", "--from", "the diner: layout", "the layout"]);
+        let (_, made_from) = iteration_warning(&place, &layout).unwrap().expect("a Save on a layout a document was written from gave no warning");
+        assert!(made_from.starts_with("1 block in "), "{made_from}");
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Catches a filed edit named with two dates, the old file's kept after
+    /// the new one.
+    #[test]
+    fn a_filed_edit_keeps_one_date() {
+        assert_eq!(undated("2026-11-10-03-05-diner-beat-sheet"), "diner-beat-sheet");
+        assert_eq!(undated("2026-11-10_03-05-diner-beat-sheet"), "diner-beat-sheet");
+        assert_eq!(undated("diner-beat-sheet"), "diner-beat-sheet");
+        assert_eq!(undated("2026-11-10-03-05-"), "2026-11-10-03-05-");
+        assert_eq!(undated("2026-keyframe"), "2026-keyframe");
     }
 
     /// Catches the warning naming cells by their steps' lowercase names, as
@@ -1832,4 +1887,5 @@ mod tests {
         }
     }
 }
+
 

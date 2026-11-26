@@ -295,15 +295,20 @@ pub(crate) fn read_assets(scripts: &Path, folder: &Path, setup: &[(String, Strin
     let canon = crate::prompt_page::read_canon(scripts, folder, setup, pipeline)?;
     let printed = crate::prompt_page::script(scripts, folder, setup, "pipeline.py", &["touches", pipeline, "--json"])?;
     let touches: Value = serde_json::from_str(&printed).map_err(|error| format!("What is out of date could not be read: {error}"))?;
+    Ok(assets_from(scripts, folder, setup, pipeline, &canon, &touches))
+}
+
+/// The project's assets from its canon and `touches --json`, already read.
+pub(crate) fn assets_from(scripts: &Path, folder: &Path, setup: &[(String, String)], pipeline: &str, canon: &Canon, touches: &Value) -> Vec<Asset> {
     let made = crate::prompt_page::script(scripts, folder, setup, "pipeline.py", &["sql", pipeline, FINISHING, "--read-only"]).unwrap_or_default();
     let made: Vec<(String, String)> = made
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter_map(|row| Some((row.get("source")?.as_str()?.to_string(), row.get("artifact")?.as_str()?.to_string())))
         .collect();
-    let mut found = assets(folder, &canon, &touches);
-    fill_finishing(&mut found, &made, &canon, &touches);
-    Ok(found)
+    let mut found = assets(folder, canon, touches);
+    fill_finishing(&mut found, &made, canon, touches);
+    found
 }
 
 /// Each asset in use's finishing, from what canon records as made from its

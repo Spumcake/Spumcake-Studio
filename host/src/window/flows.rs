@@ -1476,6 +1476,8 @@ impl HostWindow {
     /// that could not be written stops the switch or quit, so nothing is
     /// lost.
     fn start_closing(&mut self, closing: Closing) {
+        // A cell being typed in is sent first, so its words are kept.
+        self.commit_editing(None);
         let mut waiting = Vec::new();
         for (index, started) in self.apps.iter_mut().enumerate() {
             if !started.running.answers() {

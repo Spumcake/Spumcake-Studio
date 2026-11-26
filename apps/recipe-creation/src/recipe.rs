@@ -13,7 +13,7 @@
 use protocol::{
     Action, AppMessage, Ask, AskButton, Cell, CellPart, CellState, CellVersion, Chord,
     ContentsKind, FileFilter, FileKind, HostMessage, IMAGE_KIND, Keys, MARKDOWN_KIND, MenuEntry, TEXT_KIND,
-    TabEntry, Tabs, ToolItem, ToolResult, Toolbar,
+    TabEntry, Tabs, ToolItem, Toolbar,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -22,6 +22,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// How long a change waits before it is written, so a burst of edits is
 /// written once.
+mod assist;
+mod brief;
+
 const WRITE_AFTER: Duration = Duration::from_secs(1);
 /// How long a failed write waits before it is tried again by itself.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
@@ -62,6 +65,9 @@ struct Recipe {
     /// A new recipe's chain not recorded yet: the order it takes once its
     /// first step is recorded.
     unrecorded: Option<u32>,
+    /// The project's brief, its cells its pages, each written back to its
+    /// page and never to a file of the recipe's own.
+    brief: bool,
 }
 
 /// A canon read waiting for its answer.
@@ -168,6 +174,11 @@ pub struct Session {
     /// Recipe indices still to ask about, after the one `ask` names.
     quit_rest: Vec<usize>,
     quitting: bool,
+    /// Blocks' filings asked of the host and not yet answered, each its
+    /// answer's key, so a quit waits until each is filed.
+    block_waits: Vec<String>,
+    /// A quit came while blocks were being filed: it is ready once they are.
+    quit_after_blocks: bool,
     /// A close of one recipe is asking, rather than the window's quit.
     closing: bool,
     saving: Option<Saving>,
@@ -201,6 +212,15 @@ pub struct Session {
     /// id, and the files of theirs being filed, by the `file_resource` id.
     new_steps: HashMap<String, NewStep>,
     filing: HashMap<String, String>,
+    /// New blocks' first words being filed, by the `file_resource` id: the
+    /// tab and the block, whose step they are put in use as once filed.
+    block_filings: HashMap<String, (String, protocol::ItemRef)>,
+    /// Each block's text last sent to be filed, so the same words are never
+    /// filed twice, as by Run before the runner answers.
+    block_sent: HashMap<String, String>,
+    /// The assistant's tool calls waiting on the host, each with what it
+    /// waits for.
+    waiting: Vec<(String, assist::Await)>,
     next_edit: u64,
     /// The cell a chain's next read shows as active, such as a new step's.
     select_next: Option<String>,
@@ -211,6 +231,10 @@ pub struct Session {
     /// The living pipeline's canon.sql and when it last changed, as last
     /// seen, so a change made elsewhere, such as in Claude Code, is read.
     canon_seen: Option<(PathBuf, SystemTime)>,
+    /// The brief's pages as last read, while it is open.
+    brief_seen: Option<brief::Stamp>,
+    /// The Audio cells' player.
+    audio: crate::audio::Audio,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -248,6 +272,8 @@ impl Session {
             ask: None,
             quit_rest: Vec::new(),
             quitting: false,
+            block_waits: Vec::new(),
+            quit_after_blocks: false,
             closing: false,
             saving: None,
             file_id: None,
@@ -265,10 +291,15 @@ impl Session {
             run_after: None,
             new_steps: HashMap::new(),
             filing: HashMap::new(),
+            block_filings: HashMap::new(),
+            block_sent: HashMap::new(),
+            waiting: Vec::new(),
             next_edit: 1,
             select_next: None,
             uses: Vec::new(),
             canon_seen: None,
+            brief_seen: None,
+            audio: crate::audio::Audio::default(),
         }
     }
 
@@ -286,8 +317,7 @@ impl Session {
                 kind: ContentsKind::Cells,
             });
         }
-        // No skills yet: the assistant reading or changing a recipe comes later.
-        messages.push(AppMessage::Tools { groups: Vec::new() });
+        messages.push(AppMessage::Tools { groups: assist::tool_groups() });
         messages.push(AppMessage::End);
         if let Some(recipe) = self.recipes.first() {
             // A new recipe's first cell, so the host draws it at once.
@@ -303,6 +333,30 @@ impl Session {
 
     /// One message from the host, and every reply.
     pub fn handle(&mut self, message: HostMessage) -> Vec<AppMessage> {
+        // An answer a tool call waits for is read once its own work is done.
+        let awaited = matches!(message, HostMessage::TouchesRead { .. } | HostMessage::IterationSaved { .. } | HostMessage::TakeUsed { .. } | HostMessage::TakeIgnored { .. }).then(|| message.clone());
+        // A block's filing answered, whatever it says.
+        let filed = match &message {
+            HostMessage::IterationSaved { tab, path, .. } => Some(format!("save:{tab}:{path}")),
+            HostMessage::TakeUsed { tab, path, .. } => Some(format!("use:{tab}:{path}")),
+            HostMessage::Filed { id, .. } => Some(format!("file:{id}")),
+            _ => None,
+        };
+        let mut out = self.handle_message(message);
+        if let Some(message) = awaited {
+            self.answered(&message, &mut out);
+        }
+        if let Some(key) = filed {
+            self.block_waits.retain(|known| *known != key);
+            if self.block_waits.is_empty() && self.quit_after_blocks {
+                self.quit_after_blocks = false;
+                self.note_quit(&mut out);
+            }
+        }
+        out
+    }
+
+    fn handle_message(&mut self, message: HostMessage) -> Vec<AppMessage> {
         let mut out = Vec::new();
         match message {
             HostMessage::Shutdown => return Vec::new(),
@@ -345,6 +399,8 @@ impl Session {
                     self.refuse(index, &error, &mut out);
                 }
             }
+            HostMessage::Command { id, arg, .. } if id == "cell_play" || id == "cell_step" || id == "cell_seek" => self.audio_command(&id, arg.as_ref(), &mut out),
+            HostMessage::IterationSaved { tab, path, error, .. } => self.document_saved(&tab, &path, error, &mut out),
             HostMessage::Command { id, arg, .. } if id == "open_chain" => {
                 if let Some(chain) = arg.as_ref().and_then(|arg| arg.get("value").or(Some(arg))).and_then(serde_json::Value::as_str) {
                     let query = protocol::canon::chain_steps(chain);
@@ -396,7 +452,7 @@ impl Session {
                 cues: Vec::new(),
                 error: Some("This workspace makes no previews.".into()),
             }),
-            HostMessage::Invoke { call, .. } => out.extend(self.invoke(call)),
+            HostMessage::Invoke { call, tab, tool, input, .. } => out.extend(self.invoke(call, &tab, &tool, &input)),
             HostMessage::Keep { tab } => {
                 let kept = match self.recipes.iter().position(|recipe| recipe.id == tab) {
                     Some(index) if self.project.is_some() => self.write_into_project(index),
@@ -426,6 +482,11 @@ impl Session {
     pub fn tick(&mut self) -> Vec<AppMessage> {
         let mut out = Vec::new();
         self.check_canon(&mut out);
+        self.check_brief(&mut out);
+        // An Audio cell playing: its time, read from the Player.
+        if let Some(cell) = self.audio.tick() {
+            self.show_transport(&cell, &mut out);
+        }
         if self.project.is_some() && self.write_due(Instant::now()) {
             out.extend(self.declared());
         }
@@ -513,8 +574,9 @@ impl Session {
         let Some(recipe) = self.recipes.get(index) else {
             return Ok(None);
         };
-        // A chain's recipe is its steps in canon.sql, never a file of its own.
-        if recipe.chain.is_some() {
+        // A chain's recipe is its steps in canon.sql, and the brief's its
+        // pages, never a file of its own.
+        if recipe.chain.is_some() || recipe.brief {
             return Ok(recipe.path.clone());
         }
         if !recipe.dirty {
@@ -596,6 +658,10 @@ impl Session {
             "save" => self.save_active(false, out),
             "save_as" => self.save_active(true, out),
             "add_cell" => self.add_cell(out),
+            "open_brief" => {
+                self.open_brief(out);
+            }
+            "audit_brief" => out.push(AppMessage::AskAssistant { text: String::from(brief::AUDIT), items: Vec::new() }),
             "delete_cell" => self.delete_cell(out),
             "run" => self.request_run(out),
             "stop" => self.request_stop(out),
@@ -642,6 +708,7 @@ impl Session {
             chain: None,
             steps: Vec::new(),
             unrecorded: None,
+            brief: false,
         });
         self.active = self.recipes.len() - 1;
         self.active
@@ -662,7 +729,11 @@ impl Session {
         let Some(asked) = self.asked.remove(id) else {
             return;
         };
-        if error.is_some() {
+        if let Some(error) = error {
+            // A tool call waiting on the chain is told why.
+            if let Asked::Steps(chain, _) = &asked {
+                self.chain_shown(chain, Some(error.to_string()), out);
+            }
             return;
         }
         match asked {
@@ -685,6 +756,7 @@ impl Session {
                     return;
                 }
                 self.show_chain(&chain, &steps, out);
+                self.chain_shown(&chain, None, out);
             }
         }
     }
@@ -717,6 +789,13 @@ impl Session {
                 // What the step makes, as far as canon.sql says; the host, which
                 // finds Skills, refines it from the skill when it draws the cell.
                 cell.kind = protocol::canon::kind_of(place, None).to_string();
+                // A written step is a Markdown block, shown rendered, as the
+                // owner set on 2026-11-21: "The recipe acts as a document in
+                // and of itself".
+                if cell.kind == protocol::canon::DOCUMENT_KIND {
+                    cell.kind = String::from(MARKDOWN_KIND);
+                    cell.state = CellState::Done;
+                }
                 cell.step = Some(protocol::StepRef { chain: place.chain.clone(), step: place.name.clone() });
                 Some(cell)
             })
@@ -746,6 +825,18 @@ impl Session {
         recipe.undo.clear();
         recipe.redo.clear();
         recipe.dirty = false;
+        // Each Audio cell's sound, its take in use, plays in its cell.
+        if let Some(project) = self.project.clone() {
+            let cache = project.join(protocol::PROJECT_DIR).join("cache").join("recipe-creation");
+            let recipe = &mut self.recipes[index];
+            for cell in recipe.cells.iter_mut().filter(|cell| cell.kind == protocol::SOUND_KIND) {
+                let file = cell.step.as_ref().and_then(|step| recipe.steps.iter().find(|known| known.name == step.step)).map(|known| known.file.clone()).unwrap_or_default();
+                if !file.is_empty() {
+                    self.audio.load(&project, &cache, &cell.id, &file);
+                }
+                cell.transport = self.audio.transport(&cell.id);
+            }
+        }
         self.active = index;
         self.emit_cells(out);
         out.extend(self.declared());
@@ -951,6 +1042,118 @@ impl Session {
         self.read_canon(protocol::canon::chain_steps(&step.chain), Asked::Steps(step.chain, false), out);
     }
 
+    /// A chain's written step, a Markdown block, edited in place: its text,
+    /// once the block loses focus, written into the project's `work/` under
+    /// the step's file's own name, and filed and published as the step's
+    /// next version through the runner's `save_iteration`, quietly, from its
+    /// current file, which is never changed, as the owner set on 2026-11-21.
+    fn save_block(&mut self, index: usize, cell: &str, out: &mut Vec<AppMessage>) {
+        let Some(folder) = self.project.clone() else { return };
+        let recipe = &self.recipes[index];
+        let Some(found) = recipe.cells.iter().find(|known| known.id == cell) else { return };
+        let Some(step) = found.step.as_ref() else { return };
+        let file = recipe.steps.iter().find(|known| known.name == step.step).map(|known| known.file.clone()).filter(|file| !file.is_empty());
+        let text = found.prompt();
+        if self.block_sent.get(cell) == Some(&text) {
+            return;
+        }
+        // A block with no file yet, a new written step's, is written under
+        // its step's name; its words are its first file.
+        let name = match &file {
+            Some(file) => Path::new(file).file_name().map_or_else(|| String::from("block.md"), |name| name.to_string_lossy().into_owned()),
+            None if text.trim().is_empty() => return,
+            None => format!("{}.md", slug(&step.step)),
+        };
+        let source = format!("work/{name}");
+        let written = std::fs::create_dir_all(folder.join("work")).and_then(|()| std::fs::write(folder.join(&source), &text));
+        if let Err(error) = written {
+            self.refuse(index, &format!("The block could not be written: {error}"), out);
+            return;
+        }
+        let at = recipe.path.as_ref().map(|path| self.relative(&path.display().to_string())).unwrap_or_default();
+        let item = protocol::ItemRef { path: at, item: Some(cell.to_string()) };
+        let tab = recipe.id.clone();
+        self.block_sent.insert(cell.to_string(), text);
+        match file {
+            Some(file) => {
+                self.block_waits.push(format!("save:{tab}:{file}"));
+                out.push(AppMessage::SaveIteration { tab, cell: item, path: file, source });
+            }
+            // Filed with `request.py resource`, then put in use as its
+            // step's artifact, as a brought cell's take is.
+            None => {
+                let filing = format!("file-{}", self.next_edit);
+                self.next_edit += 1;
+                self.block_filings.insert(filing.clone(), (tab.clone(), item));
+                self.block_waits.push(format!("file:{filing}"));
+                out.push(AppMessage::FileResource { tab, path: source, from: Vec::new(), id: Some(filing) });
+            }
+        }
+    }
+
+    /// Whether `cell` of the recipe at `index` is a chain's written step,
+    /// shown as a Markdown block.
+    fn is_block(&self, index: usize, cell: &str) -> bool {
+        self.recipes.get(index).is_some_and(|recipe| recipe.chain.is_some() && recipe.cells.iter().any(|known| known.id == cell && known.step.is_some() && known.kind == MARKDOWN_KIND))
+    }
+
+    /// The runner's answer to a block's filing: filed, so its draft is done
+    /// with, it shows rendered, and the chain's next read shows its text;
+    /// or not, and said.
+    fn document_saved(&mut self, tab: &str, path: &str, error: Option<String>, out: &mut Vec<AppMessage>) {
+        let Some(index) = self.recipes.iter().position(|recipe| recipe.id == tab) else { return };
+        let recipe = &self.recipes[index];
+        let names: Vec<String> = recipe.steps.iter().filter(|step| step.file == path).map(|step| step.name.clone()).collect();
+        if let Some(error) = error.filter(|error| !error.is_empty()) {
+            // Refused, the same words may be filed again.
+            let cells: Vec<String> = recipe.cells.iter().filter(|cell| cell.step.as_ref().is_some_and(|step| names.contains(&step.step))).map(|cell| cell.id.clone()).collect();
+            for cell in cells {
+                self.block_sent.remove(&cell);
+            }
+            self.refuse(index, &error, out);
+            return;
+        }
+        let recipe = &mut self.recipes[index];
+        for cell in recipe.cells.iter_mut().filter(|cell| cell.step.as_ref().is_some_and(|step| names.contains(&step.step))) {
+            cell.input.clear();
+            cell.state = CellState::Done;
+        }
+        let tab = tab.to_string();
+        self.emit_tab(&tab, out);
+    }
+
+    /// An Audio cell's player: play or pause (`cell_play` with `value`), a
+    /// frame back or on (`cell_step`), or a scrub (`cell_seek` with the
+    /// time), each naming its cell.
+    fn audio_command(&mut self, id: &str, arg: Option<&serde_json::Value>, out: &mut Vec<AppMessage>) {
+        let Some(arg) = arg else { return };
+        let Some(cell) = arg.get("cell").and_then(serde_json::Value::as_str).map(String::from) else { return };
+        let value = arg.get("value");
+        match id {
+            "cell_play" => self.audio.play(&cell, value.and_then(serde_json::Value::as_bool).unwrap_or(true)),
+            "cell_step" => self.audio.step(&cell, value.and_then(serde_json::Value::as_f64).unwrap_or(1.0)),
+            _ => self.audio.seek(&cell, value.and_then(serde_json::Value::as_f64).unwrap_or(0.0)),
+        }
+        // Another cell that was playing stopped: its player shows it too.
+        let shown: Vec<String> = self.recipes.iter().flat_map(|recipe| recipe.cells.iter()).filter(|known| known.transport.is_some()).map(|known| known.id.clone()).collect();
+        for known in shown {
+            self.show_transport(&known, out);
+        }
+    }
+
+    /// A cell's player as it stands, sent with its recipe's cells.
+    fn show_transport(&mut self, cell: &str, out: &mut Vec<AppMessage>) {
+        let transport = self.audio.transport(cell);
+        let Some(recipe) = self.recipes.iter_mut().find(|recipe| recipe.cells.iter().any(|known| known.id == cell)) else { return };
+        let Some(found) = recipe.cells.iter_mut().find(|known| known.id == cell) else { return };
+        if found.transport == transport {
+            return;
+        }
+        found.transport = transport;
+        let tab = recipe.id.clone();
+        self.emit_tab(&tab, out);
+    }
+
     /// Whether the recipe at `index` is a chain's.
     fn in_chain(&self, index: usize) -> bool {
         self.recipes.get(index).is_some_and(|recipe| recipe.chain.is_some())
@@ -1002,7 +1205,7 @@ impl Session {
 
     /// A new step made from `cell`: its prompt, references, where it ran,
     /// and what it made, its files filed before the step is asked for.
-    fn bring_step(&mut self, mut step: NewStep, cell: Cell, out: &mut Vec<AppMessage>) {
+    fn bring_step(&mut self, mut step: NewStep, cell: Cell, out: &mut Vec<AppMessage>) -> String {
         let prompt: Vec<&str> = cell.input.iter().filter_map(|part| match part {
             CellPart::Text { text } => Some(text.as_str()),
             _ => None,
@@ -1044,6 +1247,7 @@ impl Session {
         files.dedup();
         self.file(&id, files, Vec::new(), out);
         self.next_filing(&id, out);
+        id
     }
 
     /// Files each of `files` for the new step `id` with `file_resource`,
@@ -1177,6 +1381,28 @@ impl Session {
     /// names it where it was filed, and once every file is, its step is
     /// asked for. A file that could not be filed stops it, and says why.
     fn filed(&mut self, id: &str, file: String, error: Option<String>, out: &mut Vec<AppMessage>) {
+        // A new block's first words, filed: put in use as its step's.
+        if let Some((tab, cell)) = self.block_filings.remove(id) {
+            let error = error.filter(|error| !error.is_empty());
+            if error.is_some()
+                && let Some(item) = cell.item.as_ref()
+            {
+                self.block_sent.remove(item);
+            }
+            self.block_filed(id, &tab, &file, error.as_deref(), out);
+            match error {
+                Some(error) => {
+                    if let Some(index) = self.recipes.iter().position(|recipe| recipe.id == tab) {
+                        self.refuse(index, &error, out);
+                    }
+                }
+                None => {
+                    self.block_waits.push(format!("use:{tab}:{file}"));
+                    out.push(AppMessage::UseTake { tab, cell, path: file });
+                }
+            }
+            return;
+        }
         let Some(step_id) = self.filing.remove(id) else {
             return;
         };
@@ -1189,6 +1415,7 @@ impl Session {
         if let Some(error) = error.filter(|error| !error.is_empty()) {
             let tab = step.tab.clone();
             self.new_steps.remove(&step_id);
+            self.step_answered(&step_id, None, Some(&error), out);
             if let Some(index) = self.recipes.iter().position(|recipe| recipe.id == tab) {
                 self.refuse(index, &error, out);
             }
@@ -1214,6 +1441,9 @@ impl Session {
         let Some(step) = self.new_steps.remove(id) else {
             return;
         };
+        // A tool call that added it is answered.
+        let failed = error.clone().filter(|error| !error.is_empty());
+        self.step_answered(id, Some((step.name.clone(), step.order)), failed.as_deref(), out);
         let Some(index) = self.recipes.iter().position(|recipe| recipe.id == step.tab) else {
             return;
         };
@@ -1299,6 +1529,10 @@ impl Session {
     /// An empty cell above (`after` 0) or below (`after` 1) the active cell,
     /// which becomes active.
     fn add_near(&mut self, after: usize, out: &mut Vec<AppMessage>) {
+        // The brief's pages are project-brief's to add.
+        if self.in_brief(self.active) {
+            return;
+        }
         if self.in_chain(self.active) {
             self.add_step(out);
             return;
@@ -1330,6 +1564,9 @@ impl Session {
         let Some(source) = self.clipboard.clone() else {
             return;
         };
+        if self.in_brief(self.active) {
+            return;
+        }
         if self.in_chain(self.active) {
             match source.step {
                 None => self.bring(self.active, source, out),
@@ -1379,6 +1616,9 @@ impl Session {
     }
 
     fn move_cell(&mut self, tab: &str, id: &str, to: usize, out: &mut Vec<AppMessage>) {
+        if self.recipes.iter().any(|recipe| recipe.id == tab && recipe.brief) {
+            return;
+        }
         if let Some(index) = self.chain_index(tab) {
             self.refuse(index, NOT_MOVED, out);
             return;
@@ -1406,6 +1646,9 @@ impl Session {
         if let Some(index) = self.recipes.iter().position(|recipe| recipe.id == tab) {
             self.active = index;
         }
+        if self.in_brief(self.active) {
+            return;
+        }
         if self.in_chain(self.active) {
             self.refuse(self.active, NOT_DELETED, out);
             return;
@@ -1428,6 +1671,10 @@ impl Session {
         let Some(cell) = recipe.cells.iter_mut().find(|cell| cell.id == id && cell.kind == MARKDOWN_KIND) else {
             return;
         };
+        // A brief's kept audit is read, never edited.
+        if recipe.brief && Self::is_audit(id) {
+            return;
+        }
         if cell.state == CellState::Idle {
             return;
         }
@@ -1437,6 +1684,9 @@ impl Session {
     }
 
     fn delete_cell(&mut self, out: &mut Vec<AppMessage>) {
+        if self.in_brief(self.active) {
+            return;
+        }
         if self.in_chain(self.active) {
             self.refuse(self.active, NOT_DELETED, out);
             return;
@@ -1474,8 +1724,9 @@ impl Session {
             return;
         }
         // A step's cell is saved into its step by the host, so a chain's
-        // recipe keeps no undo of its own.
-        if recipe.chain.is_none() {
+        // recipe keeps no undo of its own, nor does the brief, whose pages
+        // are written at once.
+        if recipe.chain.is_none() && !recipe.brief {
             recipe.snapshot();
         }
         if let Some(cell) = recipe.cells.iter_mut().find(|cell| cell.id == id) {
@@ -1484,6 +1735,16 @@ impl Session {
         recipe.touched();
         let tab = tab.to_string();
         self.emit_tab(&tab, out);
+        // A chain's Markdown block is filed as its step's next version now:
+        // an edit arrives only once the block loses focus, never per key. A
+        // brief's page is written back to its page.
+        if let Some(index) = self.recipes.iter().position(|recipe| recipe.id == tab) {
+            if self.is_block(index, id) {
+                self.save_block(index, id, out);
+            } else if self.in_brief(index) {
+                self.save_page(index, id, out);
+            }
+        }
     }
 
     /// A run ended. A Markdown cell shows rendered. Any other cell keeps the
@@ -1594,6 +1855,30 @@ impl Session {
         let Some(cell) = recipe.cells.iter().find(|cell| cell.id == id) else {
             return;
         };
+        // A chain's Markdown block runs as any Markdown block does: it shows
+        // rendered, its edit filed if one is waiting. It never runs its step.
+        if self.in_brief(self.active) {
+            let index = self.active;
+            if let Some(found) = self.recipes[index].cells.iter_mut().find(|known| known.id == id) {
+                found.state = CellState::Done;
+            }
+            let tab = self.recipes[index].id.clone();
+            self.emit_tab(&tab, out);
+            return;
+        }
+        if self.is_block(self.active, &id) {
+            let waiting = !cell.input.is_empty();
+            let index = self.active;
+            if let Some(found) = self.recipes[index].cells.iter_mut().find(|known| known.id == id) {
+                found.state = CellState::Done;
+            }
+            let tab = self.recipes[index].id.clone();
+            self.emit_tab(&tab, out);
+            if waiting {
+                self.save_block(index, &id, out);
+            }
+            return;
+        }
         // A step's cell runs as its step, through request.py, whatever it
         // holds. In a chain's recipe nothing else runs: a cell there that is
         // no step would go straight to its endpoint, outside the record.
@@ -1813,6 +2098,11 @@ impl Session {
         if self.quitting {
             return;
         }
+        // A block still being filed is waited for, so its words are kept.
+        if !self.block_waits.is_empty() {
+            self.quit_after_blocks = true;
+            return;
+        }
         let dirty: Vec<usize> = self
             .recipes
             .iter()
@@ -1896,6 +2186,13 @@ impl Session {
             self.emit_cells(out);
             return;
         };
+        // The brief, kept as its folder, opens read again from its pages.
+        if self.is_brief_path(&path) {
+            if self.open_brief(out).is_none() {
+                out.push(unreadable(String::from("The project has no brief.")));
+            }
+            return;
+        }
         // A chain's recipe, kept as `pipeline/<n>/canon.sql#<chain>`, opens
         // read again from the project's canon.
         if let Some((_, chain)) = protocol::canon::chain_of_path(&path) {
@@ -1926,16 +2223,6 @@ impl Session {
         }
     }
 
-    /// Recipe Creation declares no tools, so any call is refused.
-    fn invoke(&mut self, call: String) -> Vec<AppMessage> {
-        vec![AppMessage::ToolResult(ToolResult {
-            call,
-            ok: false,
-            output: serde_json::json!({ "error": "Recipe Creation has no tools yet." }),
-            images: Vec::new(),
-        })]
-    }
-
     fn emit_cells(&mut self, out: &mut Vec<AppMessage>) {
         if let Some(recipe) = self.recipes.get(self.active) {
             let tab = recipe.id.clone();
@@ -1957,8 +2244,8 @@ impl Session {
 
     fn declared(&self) -> Vec<AppMessage> {
         let mut messages = vec![
-            AppMessage::Toolbar(toolbar(&self.adding, self.in_chain(self.active))),
-            AppMessage::Menu { rows: menu(self.project.is_some(), &self.chains) },
+            AppMessage::Toolbar(toolbar(&self.adding, self.in_chain(self.active), self.in_brief(self.active))),
+            AppMessage::Menu { rows: menu(self.project.is_some(), &self.chains, !self.brief_pages().is_empty()) },
             AppMessage::Keys(keys()),
         ];
         if let Some(recipe) = self.recipes.get(self.active) {
@@ -1972,7 +2259,7 @@ impl Session {
                         dirty: recipe.dirty,
                         close_waits: false,
                         path: recipe.path.as_ref().map(|path| path.display().to_string()),
-                        saves: recipe.chain.is_none(),
+                        saves: recipe.chain.is_none() && !recipe.brief,
                     })
                     .collect(),
                 active: recipe.id.clone(),
@@ -2047,7 +2334,7 @@ impl Recipe {
     /// A change that is the recipe's to write. A chain's recipe is its
     /// steps in canon.sql, so nothing of it is ever unwritten.
     fn touched(&mut self) {
-        if self.chain.is_none() {
+        if self.chain.is_none() && !self.brief {
             self.dirty = true;
         }
     }
@@ -2089,7 +2376,7 @@ fn keep_ask() -> Ask {
 /// All, and the dropdown, which shows the kind + adds.
 /// The toolbar. In a chain's recipe, `chain`, + adds a step, which makes
 /// an image or a written document, so its kinds are those, never "LLM".
-fn toolbar(adding: &str, chain: bool) -> Toolbar {
+fn toolbar(adding: &str, chain: bool, brief: bool) -> Toolbar {
     let button = |icon: &str, tip: &str, action: Option<&str>, enabled: bool, selected: bool| ToolItem::Button {
         icon: icon.into(),
         tip: tip.into(),
@@ -2102,34 +2389,40 @@ fn toolbar(adding: &str, chain: bool) -> Toolbar {
         items: vec![
             // The only tool for now, always selected.
             button("cursor-pointer", "Select", None, true, true),
-            button("plus", "Add cell", Some("add_cell"), true, false),
+            // The brief's pages are project-brief's to add and remove.
+            button("plus", "Add cell", Some("add_cell"), !brief, false),
             ToolItem::Separator,
-            button("scissor", "Cut cell", Some("cut"), true, false),
+            button("scissor", "Cut cell", Some("cut"), !brief, false),
             button("copy", "Copy cell", Some("copy"), true, false),
-            button("paste-clipboard", "Paste cell", Some("paste"), true, false),
-            button("trash", "Delete cell", Some("delete_cell"), true, false),
+            button("paste-clipboard", "Paste cell", Some("paste"), !brief, false),
+            button("trash", "Delete cell", Some("delete_cell"), !brief, false),
             ToolItem::Separator,
             button("play", "Run", Some("run"), true, false),
             button("square", "Stop", Some("stop"), true, false),
             // Run All waits for a later version.
             button("forward", "Run all", None, false, false),
             ToolItem::Separator,
-            if chain {
-                ToolItem::Menu {
-                    icon: String::new(),
-                    label: step_word(adding).into(),
-                    enabled: true,
-                    rows: vec![row("Image", "kind_image"), row("Document", "kind_text")],
-                }
-            } else {
-                ToolItem::Menu {
-                    icon: String::new(),
-                    label: kind_label(adding).into(),
-                    enabled: true,
-                    rows: vec![row("LLM", "kind_text"), row("Markdown", "kind_markdown"), row("Image", "kind_image")],
-                }
+        ]
+        .into_iter()
+        // What a new cell is; the brief adds none, so it has no such menu
+        // and asks the assistant for project-brief's audit instead, as
+        // rc-brief shows.
+        .chain(std::iter::once(match (brief, chain) {
+            (true, _) => ToolItem::Push { label: "Ask the assistant".into(), dark: false, enabled: true, action: Action::new("audit_brief") },
+            (false, true) => ToolItem::Menu {
+                icon: String::new(),
+                label: if adding == IMAGE_KIND { "Image" } else { "Markdown" }.into(),
+                enabled: true,
+                rows: vec![row("Image", "kind_image"), row("Markdown", "kind_markdown")],
             },
-        ],
+            (false, false) => ToolItem::Menu {
+                icon: String::new(),
+                label: kind_label(adding).into(),
+                enabled: true,
+                rows: vec![row("LLM", "kind_text"), row("Markdown", "kind_markdown"), row("Image", "kind_image")],
+            },
+        }))
+        .collect(),
         trailing: Vec::new(),
         options: Vec::new(),
         options_trailing: Vec::new(),
@@ -2151,6 +2444,13 @@ const STEP_NOT_COPIED: &str = "A step's cell can't be copied into a chain.";
 /// with the reason under it.
 fn blocks_adoption(number: usize) -> String {
     format!("Cell {number} keeps this recipe from joining its chain.")
+}
+
+/// A file name for `name`: lowercase letters and digits, words joined by
+/// hyphens, as Last order's files are named.
+fn slug(name: &str) -> String {
+    let words: Vec<String> = name.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect();
+    if words.is_empty() { String::from("block") } else { words.join("-") }
 }
 
 /// The word a new step is named with, "Untitled <word>", for the kind +
@@ -2179,7 +2479,7 @@ fn kind_label(kind: &str) -> &'static str {
 
 /// The menu. In a project every change is written by itself, so Save and
 /// Save As are not offered.
-fn menu(in_project: bool, chains: &[protocol::canon::Chain]) -> Vec<MenuEntry> {
+fn menu(in_project: bool, chains: &[protocol::canon::Chain], brief: bool) -> Vec<MenuEntry> {
     let mut rows = vec![row("New recipe", "new_recipe"), row("Open recipe…", "open")];
     // Each chain of the project's living pipeline, in order, opens as a
     // recipe, as the 3D Viewport's Open place lists its places.
@@ -2192,6 +2492,7 @@ fn menu(in_project: bool, chains: &[protocol::canon::Chain]) -> Vec<MenuEntry> {
             })
             .collect();
         rows.push(MenuEntry { enabled: !listed.is_empty(), action: None, submenu: listed, ..row("Open chain", "open_chain") });
+        rows.push(MenuEntry { enabled: brief, ..row("Open brief", "open_brief") });
     }
     if !in_project {
         rows.push(row("Save", "save"));
@@ -2689,7 +2990,7 @@ mod tests {
         let replies = session.handle(HostMessage::Keep { tab: "1".into() });
         let expected = folder.join("Untitled Recipe.smx").display().to_string();
         assert!(replies.iter().any(|reply| matches!(reply, AppMessage::Kept { path: Some(path), error: None, .. } if *path == expected)));
-        let labels: Vec<String> = menu(true, &[]).into_iter().map(|row| row.label).collect();
+        let labels: Vec<String> = menu(true, &[], false).into_iter().map(|row| row.label).collect();
         assert!(!labels.iter().any(|label| label.starts_with("Save")), "{labels:?}");
 
         let outside = project_folder("outside").join("Elsewhere.smx");
@@ -2945,7 +3246,7 @@ mod tests {
             panic!("no toolbar");
         };
         let Some(ToolItem::Menu { label, rows, .. }) = bar.items.last() else { panic!("no kinds") };
-        assert_eq!((label.as_str(), rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>()), ("Image", vec!["Image", "Document"]));
+        assert_eq!((label.as_str(), rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>()), ("Image", vec!["Image", "Markdown"]));
         // A new written document is the agent's, as Last order records one,
         // so Claude Code can make it too.
         on(&mut session, "kind_text");
@@ -3132,6 +3433,296 @@ mod tests {
         let out = again.handle(HostMessage::Open { path: Some(file.display().to_string()) });
         assert!(out.iter().any(|message| matches!(message, AppMessage::ReadCanon { query, .. } if *query == protocol::canon::chain_steps("Notes"))), "{out:?}");
         assert!(again.recipes.is_empty(), "it opened as a recipe of drafts");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// A chain's written step is a Markdown block, shown rendered; its edit,
+    /// which arrives when the block loses focus, is filed at once through
+    /// `save_iteration` from its current file, never changing that file, and
+    /// Run on it only renders it, never running its step.
+    #[test]
+    fn a_markdown_blocks_edit_is_filed_as_its_steps_next_version() {
+        let folder = project_folder("markdown-block");
+        std::fs::create_dir_all(folder.join("pipeline/002")).unwrap();
+        std::fs::create_dir_all(folder.join("brief")).unwrap();
+        std::fs::write(folder.join("brief/beat-sheet.md"), "The beat.").unwrap();
+        let mut session = Session::launch();
+        session.handle(HostMessage::Project { folder: folder.display().to_string() });
+        let out = session.handle(HostMessage::Command { id: "open_chain".into(), tab: None, arg: Some(serde_json::json!("the story")), node: None, viewport: [0.0, 0.0] });
+        let Some(AppMessage::ReadCanon { id, .. }) = out.iter().find(|message| matches!(message, AppMessage::ReadCanon { .. })).cloned() else { panic!("not read") };
+        let rows = vec![serde_json::json!({ "chain": "the story", "order": 1, "name": "beat sheet", "skill": "", "artifact": "Last order: beat sheet", "endpoint": "agent", "file": "brief/beat-sheet.md" })];
+        let out = session.handle(HostMessage::CanonRows { id, rows, error: None });
+        let (cells, _) = last_cells(&out);
+        assert_eq!((cells[0].kind.as_str(), cells[0].state), (MARKDOWN_KIND, CellState::Done), "a written step is a rendered Markdown block");
+        let tab = session.recipes[session.active].id.clone();
+        let out = session.handle(HostMessage::EditCell { tab: tab.clone(), cell: "the story/1".into(), input: text("The beat, sharper."), settings: None, endpoint: None, model: None });
+        let Some(AppMessage::SaveIteration { cell, path, source, .. }) = out.iter().find(|message| matches!(message, AppMessage::SaveIteration { .. })).cloned() else {
+            panic!("the edit was not filed: {out:?}");
+        };
+        assert_eq!((cell.item.as_deref(), path.as_str(), source.as_str()), (Some("the story/1"), "brief/beat-sheet.md", "work/beat-sheet.md"));
+        assert_eq!(std::fs::read_to_string(folder.join("work/beat-sheet.md")).unwrap(), "The beat, sharper.");
+        assert_eq!(std::fs::read_to_string(folder.join("brief/beat-sheet.md")).unwrap(), "The beat.", "the old file was changed");
+        // Run renders it, never running its step, and files the same words
+        // only once.
+        session.handle(HostMessage::SelectCell { tab: tab.clone(), cell: "the story/1".into() });
+        let out = session.handle(HostMessage::Command { id: "run".into(), tab: Some(tab.clone()), arg: None, node: None, viewport: [0.0, 0.0] });
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::RunCell { .. })), "a block ran its step");
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::SaveIteration { .. })), "one edit was filed twice");
+        // Refused, it says why, and the same words may be filed again; filed,
+        // its draft is done with, rendered.
+        let out = session.handle(HostMessage::IterationSaved { tab: tab.clone(), path: path.clone(), file: None, error: Some("The iteration could not be saved.".into()) });
+        assert!(out.iter().any(|message| matches!(message, AppMessage::Notices { .. })));
+        let out = session.handle(HostMessage::Command { id: "run".into(), tab: Some(tab.clone()), arg: None, node: None, viewport: [0.0, 0.0] });
+        assert!(out.iter().any(|message| matches!(message, AppMessage::SaveIteration { .. })), "a refused edit could not be filed again");
+        let out = session.handle(HostMessage::IterationSaved { tab: tab.clone(), path: path.clone(), file: Some("prompts/resources/beat-sheet.md".into()), error: None });
+        let (cells, _) = last_cells(&out);
+        assert!(cells[0].input.is_empty());
+        assert_eq!(cells[0].state, CellState::Done);
+        // A quit while an edit is being filed waits for its answer.
+        let out = session.handle(HostMessage::EditCell { tab: tab.clone(), cell: "the story/1".into(), input: text("The beat, sharper still."), settings: None, endpoint: None, model: None });
+        assert!(out.iter().any(|message| matches!(message, AppMessage::SaveIteration { .. })), "{out:?}");
+        let out = session.handle(HostMessage::Quit);
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::QuitReady)), "the quit did not wait for the block");
+        let out = session.handle(HostMessage::IterationSaved { tab, path, file: Some("prompts/resources/beat-sheet-2.md".into()), error: None });
+        assert!(out.iter().any(|message| matches!(message, AppMessage::QuitReady)), "{out:?}");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// Catches a new block's first words lost: a written step with no file
+    /// yet files them with `request.py resource` and puts them in use as its
+    /// step's artifact, as a brought cell's take is; an empty block files
+    /// nothing.
+    #[test]
+    fn a_new_blocks_first_words_become_its_steps_file() {
+        let folder = project_folder("new-block");
+        std::fs::create_dir_all(folder.join("pipeline/002")).unwrap();
+        let mut session = Session::launch();
+        session.handle(HostMessage::Project { folder: folder.display().to_string() });
+        let out = session.handle(HostMessage::Command { id: "open_chain".into(), tab: None, arg: Some(serde_json::json!("the story")), node: None, viewport: [0.0, 0.0] });
+        let Some(AppMessage::ReadCanon { id, .. }) = out.iter().find(|message| matches!(message, AppMessage::ReadCanon { .. })).cloned() else { panic!("not read") };
+        let rows = vec![serde_json::json!({ "chain": "the story", "order": 1, "name": "Untitled Document", "skill": "", "artifact": "Last order: untitled document", "endpoint": "agent", "file": "" })];
+        session.handle(HostMessage::CanonRows { id, rows, error: None });
+        let tab = session.recipes[session.active].id.clone();
+        let out = session.handle(HostMessage::EditCell { tab: tab.clone(), cell: "the story/1".into(), input: text(""), settings: None, endpoint: None, model: None });
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::FileResource { .. })), "an empty block was filed");
+        let out = session.handle(HostMessage::EditCell { tab: tab.clone(), cell: "the story/1".into(), input: text("# Tone note"), settings: None, endpoint: None, model: None });
+        let Some(AppMessage::FileResource { path, from, id: Some(filing), .. }) = out.iter().find(|message| matches!(message, AppMessage::FileResource { .. })).cloned() else {
+            panic!("the first words were not filed: {out:?}");
+        };
+        assert_eq!((path.as_str(), from.len()), ("work/untitled-document.md", 0));
+        assert_eq!(std::fs::read_to_string(folder.join(&path)).unwrap(), "# Tone note");
+        let out = session.handle(HostMessage::Filed { id: filing, file: "prompts/resources/untitled-document.md".into(), error: None });
+        let Some(AppMessage::UseTake { cell, path, .. }) = out.iter().find(|message| matches!(message, AppMessage::UseTake { .. })).cloned() else {
+            panic!("the filed words were not put in use: {out:?}");
+        };
+        assert_eq!((cell.item.as_deref(), path.as_str()), (Some("the story/1"), "prompts/resources/untitled-document.md"));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// Catches the assistant's tools taking a path of their own: each runs
+    /// as the hand action does, and a call waiting on the host is answered
+    /// when the host answers. Lists and opens a chain, reads its cells with
+    /// Skills' words, adds a block whose words are filed as its step's,
+    /// edits a block quietly, and ignores an asset.
+    #[test]
+    fn the_assistants_tools_work_a_chains_recipe() {
+        let folder = project_folder("tools");
+        std::fs::create_dir_all(folder.join("pipeline/002")).unwrap();
+        let mut session = Session::launch();
+        let greeting = session.greeting();
+        assert!(greeting.iter().any(|message| matches!(message, AppMessage::Tools { groups } if groups.iter().any(|group| group.id == "recipe"))), "no tools declared");
+        let out = session.handle(HostMessage::Project { folder: folder.display().to_string() });
+        let chains = out.iter().find_map(|message| match message {
+            AppMessage::ReadCanon { id, query } if *query == protocol::canon::CHAINS => Some(id.clone()),
+            _ => None,
+        }).unwrap();
+        session.handle(HostMessage::CanonRows { id: chains, rows: vec![serde_json::json!({ "name": "the story", "order": 1, "title": "The story" })], error: None });
+        let invoke = |session: &mut Session, call: &str, tab: &str, tool: &str, input: serde_json::Value| {
+            session.handle(HostMessage::Invoke { call: call.into(), tab: tab.into(), tool: protocol::tool_key("recipe-creation", "recipe", tool), input, group: "g1".into() })
+        };
+        let result = |out: &[AppMessage], call: &str| out.iter().find_map(|message| match message {
+            AppMessage::ToolResult(result) if result.call == call => Some(result.clone()),
+            _ => None,
+        });
+        let first = session.recipes[0].id.clone();
+        let out = invoke(&mut session, "c1", &first, "list_chains", serde_json::json!({}));
+        assert_eq!(result(&out, "c1").unwrap().output["chains"][0]["name"], "the story");
+        // Opened, it answers once the steps are shown.
+        let out = invoke(&mut session, "c2", &first, "open_chain", serde_json::json!({ "chain": "the story" }));
+        assert!(result(&out, "c2").is_none(), "answered before the chain was read");
+        let Some(AppMessage::ReadCanon { id, .. }) = out.iter().find(|message| matches!(message, AppMessage::ReadCanon { .. })).cloned() else { panic!("not read") };
+        let rows = vec![
+            serde_json::json!({ "chain": "the story", "order": 1, "name": "beat sheet", "skill": "", "artifact": "tools: beat sheet", "endpoint": "agent", "file": "brief/beat-sheet.md" }),
+            serde_json::json!({ "chain": "the story", "order": 2, "name": "keyframe", "skill": "generate-keyframe", "artifact": "tools: keyframe", "endpoint": "fal", "file": "library/keyframe.png" }),
+        ];
+        let out = session.handle(HostMessage::CanonRows { id, rows, error: None });
+        let opened = result(&out, "c2").expect("open_chain was not answered");
+        let tab = opened.output["tab"].as_str().unwrap().to_string();
+        assert_eq!(opened.output["cells"], 2);
+        // Read with Skills' words for what is out of date.
+        let out = invoke(&mut session, "c3", &tab, "read_recipe", serde_json::json!({}));
+        let Some(AppMessage::ReadTouches { id, .. }) = out.iter().find(|message| matches!(message, AppMessage::ReadTouches { .. })).cloned() else { panic!("touches not read: {out:?}") };
+        let touches = serde_json::json!({ "out_of_date": [{ "artifact": "tools: keyframe", "why": ["beat sheet changed"] }], "unverified": [] });
+        let out = session.handle(HostMessage::TouchesRead { id, touches, error: None });
+        let read = result(&out, "c3").expect("read_recipe was not answered").output;
+        assert_eq!(read["cells"][1]["steps"][0]["out_of_date"][0], "beat sheet changed");
+        assert_eq!(read["cells"][0]["steps"][0]["file"], "brief/beat-sheet.md");
+        // A block added: its words written, filed, and the step asked for.
+        let out = invoke(&mut session, "c4", &tab, "add_cell", serde_json::json!({ "kind": "markdown", "text": "# Tone note", "name": "tone note" }));
+        let Some(AppMessage::FileResource { path, id: Some(filing), .. }) = out.iter().find(|message| matches!(message, AppMessage::FileResource { .. })).cloned() else { panic!("not filed: {out:?}") };
+        assert_eq!((path.as_str(), std::fs::read_to_string(folder.join(&path)).unwrap().as_str()), ("work/tone-note.md", "# Tone note"));
+        let out = session.handle(HostMessage::Filed { id: filing, file: "prompts/resources/tone-note.md".into(), error: None });
+        let Some(AppMessage::EditStep { id, step, .. }) = out.iter().find(|message| matches!(message, AppMessage::EditStep { .. })).cloned() else { panic!("no step asked: {out:?}") };
+        assert_eq!(step.step, "tone note");
+        let out = session.handle(HostMessage::StepEdited { id, error: None });
+        assert_eq!(result(&out, "c4").expect("add_cell was not answered").output["place"], 3);
+        // A block edited is filed quietly, answered when filed.
+        let out = invoke(&mut session, "c5", &tab, "edit_cell", serde_json::json!({ "cell": "the story/1", "text": "The beat, sharper." }));
+        assert!(out.iter().any(|message| matches!(message, AppMessage::SaveIteration { .. })), "{out:?}");
+        let out = session.handle(HostMessage::IterationSaved { tab: tab.clone(), path: "brief/beat-sheet.md".into(), file: Some("prompts/resources/beat-sheet.md".into()), error: None });
+        assert!(result(&out, "c5").expect("edit_cell was not answered").ok);
+        // A step's prompt is not the tool's to change.
+        let out = invoke(&mut session, "c6", &tab, "edit_cell", serde_json::json!({ "cell": "the story/2", "text": "Another prompt." }));
+        assert!(!result(&out, "c6").unwrap().ok);
+        // Ignored as its menu's Ignore does.
+        let out = invoke(&mut session, "c7", &tab, "ignore", serde_json::json!({ "cell": "the story/2" }));
+        assert!(out.iter().any(|message| matches!(message, AppMessage::IgnoreTake { path, .. } if path == "library/keyframe.png")), "{out:?}");
+        let out = session.handle(HostMessage::TakeIgnored { tab: tab.clone(), path: "library/keyframe.png".into(), error: None });
+        assert!(result(&out, "c7").expect("ignore was not answered").ok);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// Catches the brief shown as anything but its pages: Open brief shows
+    /// each page of brief/ as a rendered Markdown block, an edit is written
+    /// back to its page and nowhere else, pages are never added, moved, or
+    /// deleted, "Ask the assistant" asks for the audit, a page changed
+    /// elsewhere shows, and the tab opens again from its folder.
+    #[test]
+    fn the_brief_opens_as_its_pages() {
+        let folder = project_folder("brief");
+        std::fs::create_dir_all(folder.join("brief")).unwrap();
+        std::fs::write(folder.join("brief/001-film.html"), "<!doctype html><html><body><h1>Film</h1></body></html>").unwrap();
+        std::fs::write(folder.join("brief/002-film.md"), "# Film, again").unwrap();
+        let mut session = Session::launch();
+        let out = session.handle(HostMessage::Project { folder: folder.display().to_string() });
+        let Some(AppMessage::Menu { rows }) = out.iter().find(|message| matches!(message, AppMessage::Menu { .. })).cloned() else { panic!("no menu") };
+        assert!(rows.iter().any(|row| row.label == "Open brief" && row.enabled));
+        let out = session.handle(HostMessage::Command { id: "open_brief".into(), tab: None, arg: None, node: None, viewport: [0.0, 0.0] });
+        let (cells, _) = last_cells(&out);
+        let ids: Vec<&str> = cells.iter().map(|cell| cell.id.as_str()).collect();
+        assert_eq!(ids, ["brief/001-film.html", "brief/002-film.md"]);
+        assert!(cells.iter().all(|cell| cell.kind == MARKDOWN_KIND && cell.state == CellState::Done));
+        assert_eq!(cells[1].prompt(), "# Film, again");
+        assert!(out.iter().any(|message| matches!(message, AppMessage::Toolbar(toolbar) if toolbar.items.iter().any(|item| matches!(item, ToolItem::Push { label, .. } if label == "Ask the assistant")))));
+        // It adds no cell, so it has no menu of what a new cell is.
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::Toolbar(toolbar) if toolbar.items.iter().any(|item| matches!(item, ToolItem::Menu { .. })))), "the brief offers a kind of cell");
+        let tab = session.recipes[session.active].id.clone();
+        // Edited, written back to its page alone.
+        let out = session.handle(HostMessage::EditCell { tab: tab.clone(), cell: "brief/002-film.md".into(), input: text("# Film, sharper"), settings: None, endpoint: None, model: None });
+        assert!(!out.iter().any(|message| matches!(message, AppMessage::SaveIteration { .. } | AppMessage::FileResource { .. })));
+        assert_eq!(std::fs::read_to_string(folder.join("brief/002-film.md")).unwrap(), "# Film, sharper");
+        session.write_all();
+        assert!(!std::fs::read_dir(folder.join("work")).into_iter().flatten().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with("brief")), "the brief was written as a recipe");
+        // Never added, moved, or deleted.
+        session.handle(HostMessage::Command { id: "add_cell".into(), tab: Some(tab.clone()), arg: None, node: None, viewport: [0.0, 0.0] });
+        session.handle(HostMessage::MoveCell { tab: tab.clone(), cell: "brief/002-film.md".into(), to: 0 });
+        session.handle(HostMessage::DeleteCell { tab: tab.clone(), cell: "brief/001-film.html".into() });
+        let ids: Vec<String> = session.recipes[session.active].cells.iter().map(|cell| cell.id.clone()).collect();
+        assert_eq!(ids, ["brief/001-film.html", "brief/002-film.md"]);
+        // A page changed outside Studio since it was read is not written
+        // over: the edit is refused, and the page shown as it is now.
+        session.handle(HostMessage::ShowSource { tab: tab.clone(), cell: "brief/002-film.md".into() });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(folder.join("brief/002-film.md"), "# Film, by Claude Code").unwrap();
+        // Seen while the block is open, it is left as it is until the edit
+        // ends.
+        session.tick();
+        let out = session.handle(HostMessage::EditCell { tab: tab.clone(), cell: "brief/002-film.md".into(), input: text("# Film, by hand"), settings: None, endpoint: None, model: None });
+        assert_eq!(std::fs::read_to_string(folder.join("brief/002-film.md")).unwrap(), "# Film, by Claude Code", "an outside edit was written over");
+        assert!(out.iter().any(|message| matches!(message, AppMessage::Notices { .. })), "{out:?}");
+        assert_eq!(session.recipes[session.active].cells[1].prompt(), "# Film, by Claude Code");
+        // The audit is asked of the assistant.
+        let out = session.handle(HostMessage::Command { id: "audit_brief".into(), tab: Some(tab.clone()), arg: None, node: None, viewport: [0.0, 0.0] });
+        assert!(out.iter().any(|message| matches!(message, AppMessage::AskAssistant { text, .. } if text.starts_with("Audit the brief"))));
+        // A page changed elsewhere shows.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(folder.join("brief/001-film.html"), "<!doctype html><html><body><h1>Film, by Claude Code</h1></body></html>").unwrap();
+        let out = session.tick();
+        let (cells, _) = last_cells(&out);
+        assert!(cells[0].prompt().contains("by Claude Code"), "{out:?}");
+        // The newest kept audit shows after the pages, current while the
+        // brief and canon are as it read them, and says so once one changed.
+        let hash = |bytes: &[u8]| { use sha2::Digest; sha2::Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>() };
+        std::fs::create_dir_all(folder.join("pipeline/002")).unwrap();
+        std::fs::write(folder.join("pipeline/002/canon.sql"), "-- canon").unwrap();
+        std::fs::create_dir_all(folder.join("agent")).unwrap();
+        let page = std::fs::read(folder.join("brief/001-film.html")).unwrap();
+        std::fs::write(folder.join("agent/2026-11-20_09-00-brief-audit-002.md"), "# Brief audit, pipeline 2\n\nolder").unwrap();
+        let audit = format!("# Brief audit, pipeline 2\n\nbrief: brief/001-film.html {}\ncanon: pipeline/002/canon.sql {}\n\n## Asked for, not yet shown\n- The brief: \"a bell\" — none\n", hash(&page), hash(b"-- canon"));
+        std::fs::write(folder.join("agent/2026-11-21_10-00-brief-audit-002.md"), &audit).unwrap();
+        let out = session.tick();
+        let (cells, _) = last_cells(&out);
+        let shown = cells.last().unwrap();
+        assert_eq!((shown.id.as_str(), shown.prompt()), ("agent/2026-11-21_10-00-brief-audit-002.md", audit.clone()), "the newest audit is not shown as kept");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(folder.join("pipeline/002/canon.sql"), "-- canon, changed").unwrap();
+        let out = session.tick();
+        let (cells, _) = last_cells(&out);
+        assert!(cells.last().unwrap().prompt().starts_with("*The brief or canon changed since this audit was made, 2026-11-21 10:00*."), "{:?}", cells.last());
+        // It is read, never edited.
+        session.handle(HostMessage::ShowSource { tab: tab.clone(), cell: "agent/2026-11-21_10-00-brief-audit-002.md".into() });
+        session.handle(HostMessage::EditCell { tab: tab.clone(), cell: "agent/2026-11-21_10-00-brief-audit-002.md".into(), input: text("changed"), settings: None, endpoint: None, model: None });
+        assert_eq!(std::fs::read_to_string(folder.join("agent/2026-11-21_10-00-brief-audit-002.md")).unwrap(), audit);
+        // Kept as its folder, it opens again.
+        let mut restored = Session::launch();
+        restored.handle(HostMessage::Project { folder: folder.display().to_string() });
+        let out = restored.handle(HostMessage::Open { path: Some(folder.join("brief").display().to_string()) });
+        let (cells, _) = last_cells(&out);
+        assert_eq!(cells.len(), 3, "the pages and the audit");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// An Audio cell in a chain's recipe plays its take: its transport, with
+    /// its length and its waveform, keeps the workspace's clock; play, a
+    /// scrub, and a step move it, each naming the cell.
+    #[test]
+    fn an_audio_cell_plays_its_take() {
+        let folder = project_folder("audio");
+        std::fs::create_dir_all(folder.join("pipeline/002")).unwrap();
+        std::fs::create_dir_all(folder.join("library")).unwrap();
+        // One second of a quiet tone, 48 kHz stereo, 16 bits.
+        let (rate, seconds) = (48_000u32, 1u32);
+        let samples: Vec<i16> = (0..rate * seconds).flat_map(|n| { let v = ((n as f32 * 0.05).sin() * 3000.0) as i16; [v, v] }).collect();
+        let mut wav = Vec::new();
+        let data = (samples.len() * 2) as u32;
+        wav.extend(b"RIFF"); wav.extend((36 + data).to_le_bytes()); wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes()); wav.extend(1u16.to_le_bytes()); wav.extend(2u16.to_le_bytes());
+        wav.extend(rate.to_le_bytes()); wav.extend((rate * 4).to_le_bytes()); wav.extend(4u16.to_le_bytes()); wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data"); wav.extend(data.to_le_bytes());
+        for sample in samples { wav.extend(sample.to_le_bytes()); }
+        std::fs::write(folder.join("library/line.wav"), wav).unwrap();
+        let mut session = Session::launch();
+        session.handle(HostMessage::Project { folder: folder.display().to_string() });
+        let out = session.handle(HostMessage::Command { id: "open_chain".into(), tab: None, arg: Some(serde_json::json!("the sound")), node: None, viewport: [0.0, 0.0] });
+        let Some(AppMessage::ReadCanon { id, .. }) = out.iter().find(|message| matches!(message, AppMessage::ReadCanon { .. })).cloned() else { panic!("not read") };
+        let rows = vec![serde_json::json!({ "chain": "the sound", "order": 1, "name": "the line, voice take", "skill": "generate-voice", "artifact": "Otis: the line, voice take", "endpoint": "fal", "file": "library/line.wav" })];
+        let out = session.handle(HostMessage::CanonRows { id, rows, error: None });
+        let (cells, _) = last_cells(&out);
+        let transport = cells[0].transport.clone().expect("no player");
+        assert!((transport.length - 1.0).abs() < 0.05, "{}", transport.length);
+        assert_eq!((transport.clock, transport.rows.len(), transport.playing), (protocol::TransportClock::Workspace, 1, false));
+        assert!(std::path::Path::new(&transport.rows[0].image.path).is_file(), "no waveform was drawn");
+        let at = |value: serde_json::Value| Some(serde_json::json!({ "cell": "the sound/1", "value": value }));
+        let command = |session: &mut Session, id: &str, value: serde_json::Value| session.handle(HostMessage::Command { id: id.into(), tab: None, arg: at(value), node: None, viewport: [0.0, 0.0] });
+        let shown = |out: &[AppMessage]| last_cells(out).0[0].transport.clone().unwrap();
+        let out = command(&mut session, "cell_play", serde_json::json!(true));
+        assert!(shown(&out).playing);
+        let out = command(&mut session, "cell_play", serde_json::json!(false));
+        assert!(!shown(&out).playing);
+        let out = command(&mut session, "cell_seek", serde_json::json!(0.5));
+        assert!((shown(&out).time - 0.5).abs() < 1e-9);
+        let out = command(&mut session, "cell_step", serde_json::json!(1));
+        assert!((shown(&out).time - (0.5 + 1.0 / 24.0)).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(folder);
     }
 

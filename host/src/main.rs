@@ -11,6 +11,7 @@ mod env_file;
 mod doc;
 mod grid;
 mod history_card;
+mod html_page;
 mod icons;
 mod items;
 mod endpoints;

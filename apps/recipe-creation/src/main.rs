@@ -1,6 +1,7 @@
 //! Recipe Creation: recipes, lists of cells. The host draws and runs the
 //! cells.
 
+mod audio;
 mod recipe;
 
 use recipe::{Session, respond};

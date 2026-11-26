@@ -28,6 +28,7 @@ mod previews;
 mod project_tab;
 mod prompt_runs;
 mod publish_runs;
+pub(crate) use publish_runs::{SAVE_ITERATION, SAVE_ITERATION_TITLE, rebuild_warning};
 mod publishing;
 mod settings;
 #[cfg(test)]
@@ -202,7 +203,9 @@ struct HostWindow {
     cell_menu: Option<(String, Rect)>,
     /// An asset's menu in a step's gallery: the cell, the file shown, the
     /// tile, and whether it is outlined, so Ignore applies.
-    asset_menu: Option<(String, String, Rect, bool)>,
+    asset_menu: Option<(String, String, Rect, bool, bool)>,
+    /// Each Audio cell's transport clock, by cell.
+    cell_clocks: HashMap<String, crate::transport::Clock>,
     /// The recipe has the keyboard: its keys act on the active cell.
     recipe_focus: bool,
     /// The active cell is selected and shows its border: a click on it,
@@ -339,6 +342,7 @@ impl HostWindow {
             dragging: None,
             cell_menu: None,
             asset_menu: None,
+            cell_clocks: HashMap::new(),
             recipe_focus: false,
             cell_selected: false,
             shown_active: None,
@@ -1263,7 +1267,7 @@ impl HostWindow {
     fn note_cell_actions(&mut self, actions: Vec<crate::cells::CardAction>) {
         for action in actions {
             match action {
-                crate::cells::CardAction::Asset(cell, path, at, outlined) => self.asset_menu = Some((cell, path, at, outlined)),
+                crate::cells::CardAction::Asset(cell, path, at, outlined, edits) => self.asset_menu = Some((cell, path, at, outlined, edits)),
                 // Only a conversation cell is dragged, into a recipe; a
                 // recipe's own cells move from their menu.
                 crate::cells::CardAction::Drag(cell) => {
@@ -1366,7 +1370,13 @@ impl HostWindow {
         };
         // A step's cell is its step: the edit goes into canon.sql, with the
         // references the card showed, so editing the words keeps them.
-        if let Some(declared) = self.panel_cell(app, &tab, id).filter(|cell| cell.step.is_some()) {
+        // A written step's Markdown block's edit is its workspace's, filed as
+        // the step's next version, never the step's prompt.
+        // A written step is a block whether or not its file exists yet: a
+        // new block's first words are filed as its file by its workspace.
+        let document = self.panel_cell(app, &tab, id).is_some_and(|cell| cell.step.is_some() && cell.kind == protocol::MARKDOWN_KIND)
+            || self.panel_cell(app, &tab, id).and_then(|cell| self.chain_cells.filled(&cell)).is_some_and(|found| found.own.is_some_and(|own| own.text.is_some()));
+        if let Some(declared) = self.panel_cell(app, &tab, id).filter(|cell| cell.step.is_some() && !document) {
             let mut kept: Vec<protocol::CellPart> = input.iter().filter(|part| matches!(part, protocol::CellPart::Text { .. })).cloned().collect();
             match self.chain_cells.filled(&declared) {
                 Some(found) => kept.extend(found.cell.input.into_iter().filter(|part| !matches!(part, protocol::CellPart::Text { .. }))),
@@ -2040,10 +2050,17 @@ impl HostWindow {
         let mut filled: HashMap<String, crate::chain_cells::Filled> = HashMap::new();
         for cell in &mut listed {
             if let Some(found) = self.chain_cells.filled(cell) {
+                // A written document's edit not yet saved is its workspace's
+                // draft, shown in place of the file's text.
+                let draft = ((found.own.as_ref().is_some_and(|own| own.text.is_some()) || found.cell.kind == protocol::MARKDOWN_KIND) && !cell.input.is_empty()).then(|| cell.input.clone());
                 *cell = found.cell.clone();
+                if let Some(input) = draft {
+                    cell.input = input;
+                }
                 filled.insert(cell.id.clone(), found);
             }
         }
+        let mut cell_commands: Vec<(String, Option<serde_json::Value>)> = Vec::new();
         // A model chosen from a chevron shows before the run records it.
         for cell in &mut listed {
             if let Some((endpoint, model, effort)) = self.board.chosen.get(&cell.id) {
@@ -2076,6 +2093,15 @@ impl HostWindow {
             .iter()
             .any(|cell| ui.memory(|memory| memory.has_focus(egui::Id::new(("cell-prompt", &cell.id)))));
         self.recipe_keys(ui, app, tab, &listed, active, editing);
+        // A step's block opens only once its text is read, so nothing typed
+        // into it is lost when the text arrives; until then, while the read
+        // is under way, it waits to open.
+        let unread = |id: &str| listed.iter().any(|cell| cell.id == id && cell.step.is_some() && !filled.contains_key(id));
+        if let Some(id) = self.focus_prompt.take_if(|id| unread(id))
+            && self.chain_cells.reading()
+        {
+            self.focus_prompt = Some(id);
+        }
         if let Some(id) = self.focus_prompt.take() {
             ui.memory_mut(|memory| memory.request_focus(egui::Id::new(("cell-prompt", &id))));
             self.recipe_focus = true;
@@ -2106,6 +2132,11 @@ impl HostWindow {
                         ui.add_space(RECIPE_GAP);
                     }
                     let focused = ui.memory(|memory| memory.has_focus(egui::Id::new(("cell-prompt", &cell.id))));
+                    if focused {
+                        self.board.editing = Some((app, tab.to_string(), cell.clone()));
+                    } else if self.board.editing.as_ref().is_some_and(|(_, _, editing)| editing.id == cell.id) {
+                        self.board.editing = None;
+                    }
                     let prompt = cell.prompt();
                     let committed = self
                         .board
@@ -2122,6 +2153,10 @@ impl HostWindow {
                     let card_width = inner - RECIPE_MARGIN - RECIPE_RIGHT;
                     let rendered = crate::cells::rendered(cell) && !focused;
                     let extras = filled.get(&cell.id).map_or(0.0, |found| crate::cells::extras_height(found, card_width));
+                    // An Audio cell's player, under its prompt, as ac-anchor
+                    // draws it.
+                    let player = cell.transport.as_ref().map_or(0.0, |transport| crate::transport::height(transport) + 16.0);
+                    let extras = extras + player;
                     let height = extras
                         + if rendered {
                             crate::cells::rendered_height(ui, cell, card_width)
@@ -2142,6 +2177,23 @@ impl HostWindow {
                         crate::cells::paint_card(ui, card_row, cell, &mut draft, live.as_deref(), live.is_some(), None, &mut actions)
                     };
                     if let Some(found) = filled.get(&cell.id) {
+                        // The player sits above the references and gallery.
+                        let below = crate::cells::extras_height(found, card.width());
+                        if let Some(transport) = cell.transport.as_ref() {
+                            let height = crate::transport::height(transport);
+                            let band = Rect::from_min_max(egui::pos2(card.left() + 16.0, card.bottom() - below - height - 8.0), egui::pos2(card.right() - 16.0, card.bottom() - below - 8.0));
+                            let clock = self.cell_clocks.entry(cell.id.clone()).or_default();
+                            let mut events = Vec::new();
+                            // Each cell's row in its own id scope, so two
+                            // Audio cells' buttons never share an id.
+                            ui.push_id(("cell-transport", &cell.id), |ui| crate::transport::row(ui, clock, transport, band, &mut events));
+                            for event in events {
+                                cell_commands.push(match event {
+                                    crate::transport::Event::Command(action) => (action.id, action.arg),
+                                    crate::transport::Event::Time(time) => (String::from("cell_seek"), Some(serde_json::json!({ "cell": cell.id, "value": time }))),
+                                });
+                            }
+                        }
                         crate::cells::paint_extras(ui, card, found, &thumbnails, &mut actions);
                         // A cell with an asset in use out of date is outlined
                         // in red, so a long recipe shows where to look.
@@ -2200,6 +2252,10 @@ impl HostWindow {
             }
         }
         self.note_cell_actions(actions);
+        // Each Audio cell's player's asks, to its workspace.
+        for (id, arg) in cell_commands {
+            self.send(app, HostMessage::Command { id, tab: Some(tab.to_string()), arg, node: None, viewport: [0.0, 0.0] });
+        }
         self.cell_menu_popup(ui, app, tab, &listed);
         self.asset_menu_popup(ui, app, tab);
     }
@@ -2273,6 +2329,35 @@ impl HostWindow {
     }
 
     /// Sends a cell's typed prompt to its owner, when it differs.
+    /// A tab's close, from its ×: a cell being typed in is sent first, as
+    /// when it loses focus, so its words are kept.
+    pub(crate) fn close_tab(&mut self, app: usize, tab: String) {
+        self.commit_editing(Some((app, &tab)));
+        self.send(
+            app,
+            HostMessage::Command {
+                id: "close_tab".to_string(),
+                tab: Some(tab),
+                arg: None,
+                node: None,
+                viewport: self.viewport,
+            },
+        );
+    }
+
+    /// The cell being typed in, in that tab or any, sent as when it loses
+    /// focus.
+    pub(crate) fn commit_editing(&mut self, only: Option<(usize, &str)>) {
+        let Some((app, tab, cell)) = self.board.editing.clone() else {
+            return;
+        };
+        if only.is_some_and(|(only_app, only_tab)| only_app != app || only_tab != tab) {
+            return;
+        }
+        self.board.editing = None;
+        self.commit_draft(app, &tab, &cell);
+    }
+
     fn commit_draft(&mut self, app: usize, tab: &str, cell: &protocol::Cell) {
         let Some(draft) = self.board.drafts.get(&cell.id).cloned() else {
             return;
@@ -2299,7 +2384,7 @@ impl HostWindow {
     /// out of date, keeps it with Skills' `keep` through the runner, as a
     /// workspace's Ignore does, and its outline clears with the next read.
     fn asset_menu_popup(&mut self, ui: &mut egui::Ui, app: usize, tab: &str) {
-        let Some((cell, path, at, outlined)) = self.asset_menu.clone() else {
+        let Some((cell, path, at, outlined, edits)) = self.asset_menu.clone() else {
             return;
         };
         let mut chosen: Option<&'static str> = None;
@@ -2309,7 +2394,9 @@ impl HostWindow {
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).fill(Color32::WHITE).corner_radius(8.0).inner_margin(egui::Margin::symmetric(4, 4)).show(ui, |ui| {
                     ui.set_min_width(140.0);
-                    for (word, enabled) in [("Edit", true), ("Ignore", outlined)] {
+                    // A written block's file has Ignore alone.
+                    let words: &[(&str, bool)] = if edits { &[("Edit", true), ("Ignore", outlined)] } else { &[("Ignore", outlined)] };
+                    for &(word, enabled) in words {
                         let text = egui::RichText::new(word).font(crate::typescale::body());
                         if ui.add_enabled(enabled, egui::Button::new(text).frame(false).min_size(egui::vec2(132.0, 28.0))).clicked() {
                             chosen = Some(word);
@@ -2617,16 +2704,7 @@ impl HostWindow {
                         },
                     );
                 }
-                TabEvent::Close { app, tab } => self.send(
-                    app,
-                    HostMessage::Command {
-                        id: "close_tab".to_string(),
-                        tab: Some(tab),
-                        arg: None,
-                        node: None,
-                        viewport: self.viewport,
-                    },
-                ),
+                TabEvent::Close { app, tab } => self.close_tab(app, tab),
                 TabEvent::Plus => {
                     if let Some(action) = self.apps.get(app).and_then(|started| {
                         started.running.declared.tabs.as_ref()?.new_tab.clone()
