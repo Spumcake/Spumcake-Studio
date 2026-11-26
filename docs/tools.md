@@ -2,7 +2,7 @@
 
 Every tool Spumcake for Desktop's assistant can be offered, as the host and each workspace declare them. This file is written from the code by `UPDATE_TOOL_CATALOGUE=1 cargo test -p inpainter tool_catalogue`, and a check fails while it is out of date; do not edit it by hand. A workspace's tools also take `tab`, the tab they act on, which the host adds. Besides the tools below, each skill a person makes in Settings is offered as a tool of its own, in the host's "Your skills" group.
 
-116 tools.
+123 tools.
 
 ## The host
 
@@ -73,7 +73,17 @@ See the images in an Image Generator tab's gallery, arrange them on its filmstri
 
 ## Recipe Creation
 
-No tools.
+### Recipes (`recipe`)
+
+Open a chain of the project's pipeline as its recipe, read its cells with what each step makes and what is out of date or unverified, add a cell, edit a Markdown block, and ignore an asset that is out of date.
+
+- **`recipe-creation__recipe__list_chains`**: List the chains of the project's living pipeline, in order, each with its name and title. Each opens as a recipe. Takes nothing.
+- **`recipe-creation__recipe__open_chain`**: Open a chain as its recipe, in its own tab, or show it when it is open, as Open chain does. Returns the tab and how many cells it has. Takes `chain` (string, required).
+- **`recipe-creation__recipe__open_brief`**: Open the project's brief as a recipe, each page of brief/ a Markdown block, or show it when it is open, as Open brief does. Returns the tab and its pages. Takes nothing.
+- **`recipe-creation__recipe__read_recipe`**: Read the recipe's cells in order: each cell's id and kind; in a chain's recipe, each of its steps with the artifact it makes, its file, how it runs, and Skills' words for why it is out of date or unverified; in any other recipe, each cell's prompt and what it made. Takes nothing.
+- **`recipe-creation__recipe__add_cell`**: Add a cell at the recipe's end, as the + does. In a chain's recipe it is a new step at the chain's end: a markdown cell is a written step whose text is its first file, and any other kind runs its prompt where a new cell of its kind runs. Returns the cell, or the step and its place. Takes `kind` (string, required), `text` (string, required), `name` (string).
+- **`recipe-creation__recipe__edit_cell`**: Replace the text of a Markdown block, or of a draft cell's prompt, as editing it by hand does. A chain's block is filed as its step's next version, quietly, and what was made from it is outlined. A step's prompt is not changed here. Takes `cell` (string, required), `text` (string, required).
+- **`recipe-creation__recipe__ignore`**: Ignore an asset in use that is out of date, as Ignore on its menu does: it is kept as it is, and its outline clears. Takes `cell` (string, required), `artifact` (string).
 
 ## Storyboard Generator
 

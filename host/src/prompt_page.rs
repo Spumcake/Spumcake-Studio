@@ -89,49 +89,59 @@ pub(crate) fn script(scripts: &Path, folder: &Path, setup: &[(String, String)], 
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// The canon, read through `pipeline.py sql --read-only`.
+/// The canon, read through `pipeline.py sql --read-only` in one query, as
+/// each query loads canon.sql again: every artifact's file, each step's
+/// place, skill, artifact and template, and the timing facts, each row one
+/// JSON array tagged with its table, since a name can hold " | ".
+const CANON: &str = "SELECT json_array('artifact', id, file, published) FROM artifact \
+                     UNION ALL SELECT json_array('step', chain, name, ord, skill, artifact, template) FROM step \
+                     UNION ALL SELECT json_array('fact', element, name, value) FROM fact WHERE name IN ('start', 'end', 'in')";
+
 pub(crate) fn read_canon(scripts: &Path, folder: &Path, setup: &[(String, String)], pipeline: &str) -> Result<Canon, String> {
-    let rows = script(scripts, folder, setup, "pipeline.py", &["sql", pipeline, "SELECT id, file, published FROM artifact", "--read-only"])?;
+    let rows = script(scripts, folder, setup, "pipeline.py", &["sql", pipeline, CANON, "--read-only"])?;
+    let rows: Vec<Vec<Value>> = rows.lines().filter_map(|row| match serde_json::from_str::<Value>(row) {
+        Ok(Value::Array(cells)) => Some(cells),
+        _ => None,
+    }).collect();
     let mut canon = Canon::default();
-    for row in rows.lines() {
-        let cells: Vec<&str> = row.split(" | ").collect();
-        if cells.len() < 3 || cells[1].is_empty() {
-            continue;
-        }
-        canon.files.insert(cells[0].to_string(), cells[1].to_string());
-        if !cells[2].trim().is_empty() {
-            canon.published.insert(cells[1].to_string());
-        }
-    }
-    // Each step's artifact as one JSON row, since a name can hold " | ".
-    let steps = script(scripts, folder, setup, "pipeline.py", &["sql", pipeline, "SELECT json_array(chain, name, artifact) FROM step WHERE artifact IS NOT NULL AND artifact != ''", "--read-only"]).unwrap_or_default();
-    for row in steps.lines() {
-        if let Ok(Value::Array(cells)) = serde_json::from_str::<Value>(row)
-            && let [Value::String(chain), Value::String(step), Value::String(artifact)] = cells.as_slice()
-        {
-            canon.step_artifacts.insert((chain.clone(), step.clone()), artifact.clone());
-        }
-    }
-    let places = script(scripts, folder, setup, "pipeline.py", &["sql", pipeline, "SELECT json_array(chain, name, ord, skill) FROM step", "--read-only"]).unwrap_or_default();
-    for row in places.lines() {
-        if let Ok(Value::Array(cells)) = serde_json::from_str::<Value>(row)
-            && let [Value::String(chain), Value::String(step), order, skill] = cells.as_slice()
-        {
-            let key = (chain.clone(), step.clone());
-            if let Some(order) = order.as_i64() {
-                canon.step_orders.insert(key.clone(), order);
+    let mut facts = String::new();
+    for row in &rows {
+        match row.as_slice() {
+            [Value::String(table), Value::String(id), Value::String(file), published] if table == "artifact" && !file.is_empty() => {
+                canon.files.insert(id.clone(), file.clone());
+                if !published.is_null() && published.as_str() != Some("") {
+                    canon.published.insert(file.clone());
+                }
             }
-            if let Some(skill) = skill.as_str().filter(|skill| !skill.is_empty()) {
-                canon.step_skills.insert(key, skill.to_string());
+            [Value::String(table), Value::String(chain), Value::String(step), order, skill, artifact, _] if table == "step" => {
+                let key = (chain.clone(), step.clone());
+                if let Some(order) = order.as_i64() {
+                    canon.step_orders.insert(key.clone(), order);
+                }
+                if let Some(skill) = skill.as_str().filter(|skill| !skill.is_empty()) {
+                    canon.step_skills.insert(key.clone(), skill.to_string());
+                }
+                if let Some(artifact) = artifact.as_str().filter(|artifact| !artifact.is_empty()) {
+                    canon.step_artifacts.insert(key, artifact.to_string());
+                }
             }
+            [Value::String(table), fact @ ..] if table == "fact" => {
+                // A value stored as a number reads as its text, as printed.
+                let fact: Vec<Value> = fact.iter().map(|cell| match cell {
+                    Value::Number(number) => Value::String(number.to_string()),
+                    other => other.clone(),
+                }).collect();
+                facts.push_str(&Value::Array(fact).to_string());
+                facts.push('\n');
+            }
+            _ => {}
         }
     }
-    let facts = script(scripts, folder, setup, "pipeline.py", &["sql", pipeline, "SELECT json_array(element, name, value) FROM fact WHERE name IN ('start', 'end', 'in')", "--read-only"]).unwrap_or_default();
     (canon.cues, canon.frame_starts) = timing_facts(&facts);
-    let templates = script(scripts, folder, setup, "pipeline.py", &["sql", pipeline, "SELECT json_array(artifact, template) FROM step WHERE artifact IS NOT NULL AND artifact != ''", "--read-only"]).unwrap_or_default();
-    for row in templates.lines() {
-        if let Ok(Value::Array(cells)) = serde_json::from_str::<Value>(row)
-            && let [Value::String(artifact), Value::String(template)] = cells.as_slice()
+    // The cues each sound's template names, by the file of its artifact.
+    for row in &rows {
+        if let [Value::String(table), _, _, _, _, Value::String(artifact), Value::String(template)] = row.as_slice()
+            && table == "step"
             && let Some(file) = canon.files.get(artifact)
         {
             let named = named_cues(template);

@@ -57,6 +57,12 @@ pub struct Cell {
     /// one, the cell is a draft that carries its own prompt until it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<StepRef>,
+    /// A sound cell's player, which its workspace plays and keeps the clock
+    /// of, drawn by the host inside the card: play, a frame back and on, the
+    /// time, and the sound's waveform. Its actions carry `{"cell": <id>}`,
+    /// and a scrub is sent as the command `cell_seek` with the time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<crate::Transport>,
 }
 
 /// Where a cell ran, as a step brought from it is to run: Studio's
@@ -195,6 +201,7 @@ impl Cell {
             settings: None,
             current: None,
             step: None,
+            transport: None,
         }
     }
 

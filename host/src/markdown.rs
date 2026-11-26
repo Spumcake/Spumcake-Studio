@@ -68,6 +68,10 @@ enum Block {
 }
 
 fn parse(text: &str) -> Vec<Block> {
+    // A whole HTML page, such as a brief's, is read as the Markdown it says.
+    if let Some(markdown) = crate::html_page::as_markdown(text) {
+        return parse(&markdown);
+    }
     let mut blocks = Vec::new();
     let mut paragraph: Vec<String> = Vec::new();
     let mut lines = text.lines().peekable();

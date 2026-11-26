@@ -373,6 +373,48 @@ fn a_recipe_adds_runs_and_undoes_a_cell() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Catches words typed into a cell lost when its tab closes, or the window
+/// quits, before the cell loses focus: each is sent first, as on blur, so
+/// the recipe written into the project holds them.
+#[test]
+fn words_being_typed_are_kept_when_the_tab_closes_or_the_window_quits() {
+    let dir = scratch("typing-kept");
+    let stand_in = StandIn::start(Vec::new());
+    let mut window = project_window(apps(), &stand_in, &dir);
+    let (_, folder, _) = window.here();
+    window.select("recipe-creation");
+    show_workspace(&mut window);
+    // The recipe as written into the project, at its root or in work/.
+    let written = |folder: &std::path::Path, words: &str| {
+        [folder.to_path_buf(), folder.join("work")].iter().flat_map(|at| std::fs::read_dir(at).into_iter().flatten().flatten()).any(|entry| {
+            entry.path().extension().is_some_and(|extension| extension == "smx") && std::fs::read_to_string(entry.path()).unwrap_or_default().contains(words)
+        })
+    };
+    let app = window.app.apps.iter().position(|started| started.id == "recipe-creation").unwrap();
+    // The shown recipe's first cell, as the closed recipe's may be kept.
+    let type_unfinished = move |window: &mut Window, words: &str| {
+        let running = &window.app.apps[app].running;
+        let shown = running.tabs().1.clone().unwrap();
+        let cell = running.declared.cells.get(&shown).map(|(cells, _)| cells[0].id.clone()).unwrap();
+        window.ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(("cell-prompt", &cell))));
+        window.step();
+        window.events.push(egui::Event::Text(words.to_string()));
+        window.step();
+    };
+    type_unfinished(&mut window, "Kept when its tab closed.");
+    let tab = window.app.apps[app].running.tabs().1.clone().unwrap();
+    window.app.close_tab(app, tab);
+    let kept = folder.clone();
+    window.until(move |_| written(&kept, "Kept when its tab closed."));
+    command(&mut window, "recipe-creation", "new_recipe");
+    window.until(move |host| host.apps[app].running.tabs().1.as_ref().is_some_and(|shown| host.apps[app].running.declared.cells.contains_key(shown)));
+    type_unfinished(&mut window, "Kept when the window quit.");
+    window.logo(crate::chat::LogoChoice::Quit);
+    let kept = folder.clone();
+    window.until(move |_| written(&kept, "Kept when the window quit."));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// C-4. A conversation cell dragged onto a recipe is copied onto its end.
 #[test]
 fn dragging_a_cell_onto_a_recipe_copies_it() {
